@@ -1,0 +1,342 @@
+# SFTP 插件的 CI 与自动发版工作流，同时作为本仓库后续插件的参考模板。
+#
+# 多插件仓库约定：
+# - 每个插件位于 plugins/<name>/，拥有自己的 plugin.json 版本、CHANGELOG、
+#   独立 Release tag 命名空间 <name>-v<version>、独立工作流和 Registry 注册文件。
+# - 新增插件时复制本文件为 .github/workflows/<name>.yml，把 sftp/SFTP 与
+#   sftp-v<version> 全局替换为新插件的目录名/tag 前缀，并调整 paths、脚本与清单路径
+#   （push 只监听该插件的 plugins/<name>/plugin.json）。
+#
+# 触发策略：
+# - push master 只监听 plugins/sftp/plugin.json（发版时改 version 必然命中），
+#   普通源码/文档 push 不触发 6 平台构建；PR 改动 plugins/sftp/** 会跑校验+构建但不发布；
+# - 自动回写 plugin.json 的提交带 [skip ci]，不会形成循环；
+# - workflow_dispatch 用于手动补发 Registry PR 或验证工作流/脚本改动。
+#
+# 发版流程（不需要手动打 tag）：
+# 1. 修改 plugins/sftp/plugin.json 的 version 并更新 CHANGELOG，提交到 master；
+# 2. push master（plugin.json 变化）触发 test + build + macos，生成 6 个平台 ZIP；
+# 3. release job 在该版本 tag 尚不存在时：
+#    - 计算 ZIP 的 sha256/size 写入 plugin.json 的 main.binaries；
+#    - 以带 [skip ci] 的提交把 plugin.json 更新推回 master；
+#    - 在该提交（即包含 main.binaries 的自动提交）上创建 tag sftp-v<version>
+#      并创建 GitHub Release、上传 6 个 ZIP；
+# 4. registry-pr job 使用 Repository secret `GHP_TOKEN` 向 DEEIX-AI/winc-registry
+#    提交/更新收录 PR（首次会自动 fork，分支固定为 plugin/<plugin id>）；创建前会
+#    检查上游是否已登记相同 version/commit（相同则跳过，同版本不同 commit 报错要求
+#    升版）以及其他分支打开的同文件 PR（冲突则报错避免重复）；tag 已存在时可通过
+#    workflow_dispatch（或包含 plugin.json 的 push）运行该 job 补齐/更新 PR；
+# 5. 若 sftp-v<version> 已存在，release job 跳过发布并提示先升版本（文档/CI 修改可用
+#    [skip ci] 提交避免无意义构建）；registry-pr 仍会用该 tag 指向的提交同步 PR。
+#
+# 权限与令牌：
+# - test/build/macos/release 使用内置 ${{ github.token }}；
+# - 仓库 Settings → Actions → General → Workflow permissions 需允许
+#   Read and write permissions（release job 已显式申请 contents: write）；
+# - 由 GITHUB_TOKEN 推送的 main.binaries 提交带 [skip ci]，不会再次触发本工作流；
+# - registry-pr 需要 Repository secret `GHP_TOKEN`（PAT）：能创建/推送自己名下的
+#   winc-registry fork 并向 DEEIX-AI/winc-registry 创建/更新 PR（通常为经典 PAT 的
+#   repo 权限，或覆盖该 fork 的 fine-grained PAT Contents+Pull requests 写权限）。
+
+name: SFTP plugin
+
+on:
+  push:
+    branches: [master]
+    # 只在插件清单变化（通常就是 version 变更/发版提交）时触发 master 全量构建与发布；
+    # 普通源码/文档 push 不跑 6 平台构建。自动回写的 plugin.json 提交带 [skip ci]，
+    # 不会再次触发。多插件仓库中每个插件工作流只监听自己的 plugin.json。
+    paths:
+      - 'plugins/sftp/plugin.json'
+  pull_request:
+    # PR 阶段对插件源码/脚本/工作流改动做完整校验与构建（不发布）。
+    paths:
+      - 'plugins/sftp/**'
+      - '.github/scripts/publish-registry-pr.py'
+      - '.github/workflows/sftp.yml'
+  # 手动触发：可用于补发/同步 Registry PR，或验证工作流/脚本改动。
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # 共用校验：词条完整性、单元测试、release 构建与 Winc 插件清单检查。
+  # 只有 test 通过后 build / macos 才启动。
+  test:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: plugins/sftp
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check locales
+        run: python3 scripts/check-locales.py
+      - name: Unit tests
+        run: cargo test --locked
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Winc plugin check
+        run: |
+          set -e
+          # 使用固定版本（含 winc/showPage，revision 48）的 Winc AppImage 校验清单；解包运行避免依赖 FUSE。
+          curl -fsSL -o /tmp/winc.AppImage https://github.com/DEEIX-AI/Winc/releases/download/v0.4.1-nightly.4/Winc-0.4.1-nightly.4-linux-x64.AppImage
+          chmod +x /tmp/winc.AppImage
+          /tmp/winc.AppImage --appimage-extract-and-run plugin check .
+
+  # Linux 与 Windows 使用各自的原生 x64/arm64 runner 构建。
+  # macOS 的两个架构单独放在下面的 macos job 中，避免占用两个稀缺的 ARM64 名额。
+  build:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            name: linux-x64
+            bin: winc-sftp
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            name: linux-arm64
+            bin: winc-sftp
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            name: windows-x64
+            bin: winc-sftp.exe
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            name: windows-arm64
+            bin: winc-sftp.exe
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: plugins/sftp
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package Winc binary archive
+        shell: bash
+        # ZIP 根目录必须直接是 winc-sftp / winc-sftp.exe：Winc 会把 ZIP 解压进
+        # 插件的 .winc-bin/，不能把 ZIP 再包一层 .winc-bin/。
+        # 用 Python zipfile 在 4 个 runner 上统一打包并保留 Unix 可执行位。
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          PYTHON=python3
+          command -v "$PYTHON" >/dev/null 2>&1 || PYTHON=python
+          # 注意：<<'PY' 是带引号的 heredoc，shell 不会替换变量；Python 必须
+          # 通过 os.environ 读取 env 中传入的 target/bin_name/name。
+          "$PYTHON" - <<'PY'
+          import os, pathlib, zipfile
+          target = os.environ["target"]
+          bin_name = os.environ["bin_name"]
+          name = os.environ["name"]
+          src = pathlib.Path(f"target/{target}/release/{bin_name}")
+          out = pathlib.Path(f"release/sftp-{name}.zip")
+          out.parent.mkdir(parents=True, exist_ok=True)
+          with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+              info = zipfile.ZipInfo(src.name)
+              info.compress_type = zipfile.ZIP_DEFLATED
+              info.external_attr = (0o755 & 0o777) << 16
+              zf.writestr(info, src.read_bytes())
+          print(f"packaged {out} ({out.stat().st_size} bytes)")
+          PY
+        env:
+          target: ${{ matrix.target }}
+          bin_name: ${{ matrix.bin }}
+          name: ${{ matrix.name }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sftp-${{ matrix.name }}
+          path: plugins/sftp/release/sftp-${{ matrix.name }}.zip
+          if-no-files-found: error
+
+  # macOS x64 与 arm64 合并在一个 Apple Silicon runner 上顺序交叉编译：
+  # - 只排一个 macOS runner，避免同时等待两个稀缺的 ARM64 名额；
+  # - Xcode SDK 支持在 arm64 上链接 x86_64 目标（官方 Winc 插件也这样构建）；
+  # - 若未来 runner 池调整，可改为 macos-15-intel 交叉编译 arm64 或拆分为矩阵，
+  #   同时同步修改 release.needs。
+  macos:
+    needs: test
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: plugins/sftp
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Add Rust macOS targets
+        run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
+      - name: Build and package macOS binaries
+        shell: bash
+        env:
+          # 与官方原生插件保持一致的最低 macOS 版本。
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          PYTHON=python3
+          command -v "$PYTHON" >/dev/null 2>&1 || PYTHON=python
+          for pair in "x86_64-apple-darwin:macos-x64" "aarch64-apple-darwin:macos-arm64"; do
+            target="${pair%%:*}"
+            name="${pair##*:}"
+            cargo build --release --locked --target "$target"
+            # 同样通过环境变量向带引号的 Python heredoc 传参。
+            TARGET="$target" NAME="$name" "$PYTHON" - <<'PY'
+          import os, pathlib, zipfile
+          target = os.environ["TARGET"]
+          name = os.environ["NAME"]
+          src = pathlib.Path(f"target/{target}/release/winc-sftp")
+          out = pathlib.Path(f"release/sftp-{name}.zip")
+          with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+              info = zipfile.ZipInfo(src.name)
+              info.compress_type = zipfile.ZIP_DEFLATED
+              info.external_attr = (0o755 & 0o777) << 16
+              zf.writestr(info, src.read_bytes())
+          print(f"packaged {out} ({out.stat().st_size} bytes)")
+          PY
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sftp-macos
+          path: plugins/sftp/release/sftp-macos-*.zip
+          if-no-files-found: error
+
+  # 仅在 master 的 push / 手动触发时运行；PR 不发布。
+  # 需要 contents: write 以提交 plugin.json、创建 tag 与 Release。
+  release:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    needs: [test, build, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.manifest.outputs.tag }}
+      version: ${{ steps.manifest.outputs.version }}
+      commit: ${{ steps.manifest.outputs.commit }}
+      released: ${{ steps.manifest.outputs.released }}
+    steps:
+      # 发版后要把包含 main.binaries 的提交推送到 master，并在该提交上打 tag，
+      # 因此这里检出分支而不是手动 tag。
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+      # 收集 4 个矩阵 artifact + macos artifact 内的 6 个 ZIP 到 release/。
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sftp-*
+          merge-multiple: true
+          path: release
+      - name: Update main.binaries and commit to master
+        id: manifest
+        run: |
+          set -euo pipefail
+          # tag 名由 plugin.json 的 version 推导，不需要手动创建/推送 tag。
+          VERSION=$(python3 -c 'import json; print(json.load(open("plugins/sftp/plugin.json"))["version"])')
+          TAG="sftp-v${VERSION}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if git ls-remote --tags --exit-code origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "released=false" >> "$GITHUB_OUTPUT"
+            # 取 tag 指向的提交（兼容轻量 tag/附注 tag），供 workflow_dispatch
+            # 手动补发 Registry PR 时使用。
+            TAG_COMMIT=$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}" | tail -n 1 | awk '{print $1}')
+            echo "commit=$TAG_COMMIT" >> "$GITHUB_OUTPUT"
+            echo "::notice::Tag $TAG already exists; skip release. Bump version in plugins/sftp/plugin.json to release again (or add [skip ci] for docs-only commits)."
+            exit 0
+          fi
+          # 脚本读取 release 目录下 6 个 ZIP，计算 sha256/size，写入 plugin.json
+          # 的 main.binaries，URL 指向本仓库该 tag 的 Release 资产。
+          python3 plugins/sftp/scripts/update-binaries.py \
+            --tag "$TAG" \
+            --dir release \
+            --repo "$GITHUB_REPOSITORY"
+          git add plugins/sftp/plugin.json
+          if git diff --cached --quiet; then
+            echo "plugin.json already contains binaries for $TAG"
+          else
+            # actions/checkout 不会自动配置提交身份，否则 git commit 会报
+            # Author identity unknown。这里用 GitHub 默认环境变量
+            # GITHUB_ACTOR / GITHUB_ACTOR_ID 使用触发工作流的用户身份
+            # （如 lx0758 <9001145+lx0758@users.noreply.github.com>）。
+            git config user.name "${GITHUB_ACTOR}"
+            git config user.email "${GITHUB_ACTOR_ID}+${GITHUB_ACTOR}@users.noreply.github.com"
+            # [skip ci] 防止 GITHUB_TOKEN 推送的自动提交再次触发本工作流。
+            git commit -m "chore(sftp): update main.binaries for ${TAG} [skip ci]"
+            git fetch origin master
+            git rebase origin/master
+            git push origin HEAD:master
+          fi
+          # 后续 tag 与 Release 必须指向这笔包含 main.binaries 的提交。
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "released=true" >> "$GITHUB_OUTPUT"
+      - name: Create tag and GitHub Release at binaries commit
+        if: steps.manifest.outputs.skip != 'true'
+        env:
+          # 使用内置 github.token（Actions 自动注入），无需自定义 PAT。
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.manifest.outputs.tag }}
+          TARGET: ${{ steps.manifest.outputs.commit }}
+        run: |
+          set -euo pipefail
+          # --target 使 GitHub 在 TARGET 提交（即包含 main.binaries 的自动提交）上
+          # 创建 tag 并创建 Release；因此 tag 与 Winc Registry 注册使用同一提交。
+          gh release create "$TAG" \
+            release/sftp-linux-x64.zip \
+            release/sftp-linux-arm64.zip \
+            release/sftp-macos-x64.zip \
+            release/sftp-macos-arm64.zip \
+            release/sftp-windows-x64.zip \
+            release/sftp-windows-arm64.zip \
+            --target "$TARGET" \
+            --title "$TAG" \
+            --generate-notes
+          echo "Created tag and release $TAG at $TARGET"
+
+  # 自动向 Winc Registry 提交/更新收录 PR：
+  # - 只要 release job 产出了本次版本的 commit/tag 就运行：新 release 成功时会跑，
+  #   tag 已存在（push master 或 workflow_dispatch）时也会跑；脚本在注册文件已经
+  #   与上游一致时会直接跳过，不会重复创建 PR；
+  # - 使用 Repository secret GHP_TOKEN（不能使用内置 github.token，因为它不能
+  #   操作其他仓库）；脚本会自动 fork DEEIX-AI/winc-registry 到 token 用户下，
+  #   在分支 plugin/liux.sftp 上更新注册文件；已有打开的 PR 会原地更新；
+  # - 创建前会检查上游是否已有相同 version/commit（相同跳过、同版不同 commit 报错），
+  #   以及其他分支打开的同文件 PR（报错避免重复）；
+  # - 后续插件复制本 job 时，只需要改 --plugin-dir（以及必要的注册信息）。
+  registry-pr:
+    needs: [release]
+    if: needs.release.outputs.commit != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+      - name: Check registry token
+        env:
+          GHP_TOKEN: ${{ secrets.GHP_TOKEN }}
+        run: |
+          # GHP_TOKEN 需能推送自己的 winc-registry fork 并向 DEEIX-AI/winc-registry
+          # 创建/更新 PR（经典 PAT 的 repo 权限，或覆盖 fork 的 fine-grained PAT）。
+          if [ -z "${GHP_TOKEN:-}" ]; then
+            echo "::error::Repository secret GHP_TOKEN is missing; add a PAT that can fork/push lx0758/winc-registry and open PRs."
+            exit 1
+          fi
+      - name: Create or update Winc Registry PR
+        env:
+          GH_TOKEN: ${{ secrets.GHP_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_ACTOR_ID: ${{ github.actor_id }}
+        run: |
+          python3 .github/scripts/publish-registry-pr.py             --plugin-dir plugins/sftp             --version "${{ needs.release.outputs.version }}"             --tag "${{ needs.release.outputs.tag }}"             --commit "${{ needs.release.outputs.commit }}"             --registry-repo DEEIX-AI/winc-registry             --source-repo "${{ github.repository }}"             --run-url "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"

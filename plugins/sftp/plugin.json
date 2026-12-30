@@ -1,0 +1,408 @@
+{
+  "$schema": "https://winc.si/schema/plugin.schema.json",
+  "manifestVersion": 1,
+  "type": "code",
+  "license": "MIT",
+  "id": "liux.sftp",
+  "name": "%plugin.name%",
+  "version": "0.1.0",
+  "winc": ">=0.4.1-nightly.4",
+  "description": "%plugin.description%",
+  "categories": [
+    "tools"
+  ],
+  "permissions": [
+    {
+      "kind": "file",
+      "scope": "all"
+    },
+    {
+      "kind": "process",
+      "command": "${plugin:dir}/.winc-bin/winc-sftp"
+    },
+    {
+      "kind": "process",
+      "command": "${plugin:dir}/.winc-bin/winc-sftp.exe"
+    },
+    {
+      "kind": "process",
+      "command": "git"
+    },
+    {
+      "kind": "process",
+      "command": "ssh"
+    }
+  ],
+  "main": {
+    "command": {
+      "default": "${plugin:dir}/.winc-bin/winc-sftp",
+      "windows": "${plugin:dir}/.winc-bin/winc-sftp.exe"
+    },
+    "platforms": [
+      "macos",
+      "linux",
+      "windows"
+    ],
+    "binaries": {
+      "macos-arm64": {
+        "url": "https://github.com/lx0758/Winc-Plugins/releases/download/sftp-v0.1.0/sftp-macos-arm64.zip",
+        "sha256": "5afa4f88d611b1e25996f0fe4ecdb27d442c7f279e759874c8ce80457f8d7bb0",
+        "size": 3817011
+      },
+      "macos-x64": {
+        "url": "https://github.com/lx0758/Winc-Plugins/releases/download/sftp-v0.1.0/sftp-macos-x64.zip",
+        "sha256": "1ebfb970efd6dffc3195312ba8080969213b2d26158e8c27f06ef345d41b8246",
+        "size": 4154343
+      },
+      "linux-arm64": {
+        "url": "https://github.com/lx0758/Winc-Plugins/releases/download/sftp-v0.1.0/sftp-linux-arm64.zip",
+        "sha256": "787b6126a8355d524cfac8362a40d45c0f76b2b4e327b5d61ec936049adc9322",
+        "size": 4068334
+      },
+      "linux-x64": {
+        "url": "https://github.com/lx0758/Winc-Plugins/releases/download/sftp-v0.1.0/sftp-linux-x64.zip",
+        "sha256": "c7c9d7dbeab833d66f5471aa61f401afee18474c9b7d57a309e3f22910cc521e",
+        "size": 4299687
+      },
+      "windows-arm64": {
+        "url": "https://github.com/lx0758/Winc-Plugins/releases/download/sftp-v0.1.0/sftp-windows-arm64.zip",
+        "sha256": "685f1b95b639231983308e1e630fef8c2e53ac90f8b1f8d007b3eccf3932f46a",
+        "size": 4020949
+      },
+      "windows-x64": {
+        "url": "https://github.com/lx0758/Winc-Plugins/releases/download/sftp-v0.1.0/sftp-windows-x64.zip",
+        "sha256": "56df802cfa31e17dbde5b1e2362ba33ccd69cc78cef56623f02f37b55b7d4405",
+        "size": 4299221
+      }
+    }
+  },
+  "contributes": {
+    "pages": [
+      {
+        "id": "remote",
+        "title": "%page.remote%",
+        "icon": "icons/sftp.svg"
+      },
+      {
+        "id": "actions",
+        "title": "%page.actions%",
+        "icon": "icons/sftp.svg"
+      },
+      {
+        "id": "log",
+        "title": "%page.log%"
+      }
+    ],
+    "settings": [
+      {
+        "key": "debug",
+        "title": "%setting.debug.title%",
+        "description": "%setting.debug.description%",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "printDebugLog",
+        "title": "%setting.printDebugLog.title%",
+        "description": "%setting.printDebugLog.description%",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "downloadWhenOpenInRemoteExplorer",
+        "title": "%setting.downloadWhenOpenInRemoteExplorer.title%",
+        "description": "%setting.downloadWhenOpenInRemoteExplorer.description%",
+        "type": "boolean",
+        "default": true
+      }
+    ],
+    "menus": [
+      {
+        "command": "main:liux.sftp.upload-file",
+        "where": [
+          "file"
+        ],
+        "title": "%menu.upload%",
+        "when": {
+          "projectFiles": [
+            ".winc/sftp.json",
+            ".vscode/sftp.json"
+          ]
+        }
+      },
+      {
+        "command": "main:liux.sftp.download-file",
+        "where": [
+          "file"
+        ],
+        "title": "%menu.download%",
+        "when": {
+          "projectFiles": [
+            ".winc/sftp.json",
+            ".vscode/sftp.json"
+          ]
+        }
+      },
+      {
+        "command": "main:liux.sftp.force-upload",
+        "where": [
+          "file"
+        ],
+        "title": "%menu.forceUpload%",
+        "when": {
+          "projectFiles": [
+            ".winc/sftp.json",
+            ".vscode/sftp.json"
+          ]
+        }
+      },
+      {
+        "command": "main:liux.sftp.force-download",
+        "where": [
+          "file"
+        ],
+        "title": "%menu.forceDownload%",
+        "when": {
+          "projectFiles": [
+            ".winc/sftp.json",
+            ".vscode/sftp.json"
+          ]
+        }
+      },
+      {
+        "command": "main:liux.sftp.diff-file",
+        "where": [
+          "file"
+        ],
+        "title": "%menu.diff%",
+        "when": {
+          "projectFiles": [
+            ".winc/sftp.json",
+            ".vscode/sftp.json"
+          ]
+        }
+      },
+      {
+        "command": "main:liux.sftp.upload-folder",
+        "where": [
+          "folder"
+        ],
+        "title": "%menu.upload%",
+        "when": {
+          "projectFiles": [
+            ".winc/sftp.json",
+            ".vscode/sftp.json"
+          ]
+        }
+      },
+      {
+        "command": "main:liux.sftp.upload-changed-files",
+        "where": [
+          "folder"
+        ],
+        "title": "%menu.uploadChanged%",
+        "when": {
+          "projectFiles": [
+            ".winc/sftp.json",
+            ".vscode/sftp.json"
+          ]
+        }
+      },
+      {
+        "command": "main:liux.sftp.download-folder",
+        "where": [
+          "folder"
+        ],
+        "title": "%menu.download%",
+        "when": {
+          "projectFiles": [
+            ".winc/sftp.json",
+            ".vscode/sftp.json"
+          ]
+        }
+      },
+      {
+        "command": "main:liux.sftp.sync-local-to-remote",
+        "where": [
+          "folder"
+        ],
+        "title": "%menu.syncL2R%",
+        "when": {
+          "projectFiles": [
+            ".winc/sftp.json",
+            ".vscode/sftp.json"
+          ]
+        }
+      },
+      {
+        "command": "main:liux.sftp.sync-remote-to-local",
+        "where": [
+          "folder"
+        ],
+        "title": "%menu.syncR2L%",
+        "when": {
+          "projectFiles": [
+            ".winc/sftp.json",
+            ".vscode/sftp.json"
+          ]
+        }
+      },
+      {
+        "command": "main:liux.sftp.sync-both-directions",
+        "where": [
+          "folder"
+        ],
+        "title": "%menu.syncBoth%",
+        "when": {
+          "projectFiles": [
+            ".winc/sftp.json",
+            ".vscode/sftp.json"
+          ]
+        }
+      },
+      {
+        "command": "main:liux.sftp.test-connection",
+        "where": [
+          "folder"
+        ],
+        "title": "%menu.testConnection%",
+        "when": {
+          "projectFiles": [
+            ".winc/sftp.json",
+            ".vscode/sftp.json"
+          ]
+        }
+      },
+      {
+        "command": "main:liux.sftp.open-remote-explorer",
+        "where": [
+          "folder"
+        ],
+        "title": "%menu.remoteExplorer%",
+        "when": {
+          "projectFiles": [
+            ".winc/sftp.json",
+            ".vscode/sftp.json"
+          ]
+        }
+      },
+      {
+        "command": "main:liux.sftp.open-ssh-terminal",
+        "where": [
+          "folder"
+        ],
+        "title": "%menu.openSsh%",
+        "when": {
+          "projectFiles": [
+            ".winc/sftp.json",
+            ".vscode/sftp.json"
+          ]
+        }
+      },
+      {
+        "command": "main:liux.sftp.upload-project",
+        "where": [
+          "project"
+        ],
+        "title": "%menu.uploadProject%",
+        "when": {
+          "projectFiles": [
+            ".winc/sftp.json",
+            ".vscode/sftp.json"
+          ]
+        }
+      },
+      {
+        "command": "main:liux.sftp.upload-changed-files",
+        "where": [
+          "project"
+        ],
+        "title": "%menu.uploadAllChanged%",
+        "when": {
+          "projectFiles": [
+            ".winc/sftp.json",
+            ".vscode/sftp.json"
+          ]
+        }
+      },
+      {
+        "command": "main:liux.sftp.download-project",
+        "where": [
+          "project"
+        ],
+        "title": "%menu.downloadProject%",
+        "when": {
+          "projectFiles": [
+            ".winc/sftp.json",
+            ".vscode/sftp.json"
+          ]
+        }
+      },
+      {
+        "command": "main:liux.sftp.sync-local-to-remote",
+        "where": [
+          "project"
+        ],
+        "title": "%menu.syncL2R%",
+        "when": {
+          "projectFiles": [
+            ".winc/sftp.json",
+            ".vscode/sftp.json"
+          ]
+        }
+      },
+      {
+        "command": "main:liux.sftp.sync-remote-to-local",
+        "where": [
+          "project"
+        ],
+        "title": "%menu.syncR2L%",
+        "when": {
+          "projectFiles": [
+            ".winc/sftp.json",
+            ".vscode/sftp.json"
+          ]
+        }
+      },
+      {
+        "command": "main:liux.sftp.sync-both-directions",
+        "where": [
+          "project"
+        ],
+        "title": "%menu.syncBoth%",
+        "when": {
+          "projectFiles": [
+            ".winc/sftp.json",
+            ".vscode/sftp.json"
+          ]
+        }
+      },
+      {
+        "command": "main:liux.sftp.cancel-all-transfers",
+        "where": [
+          "project"
+        ],
+        "title": "%menu.cancelAll%",
+        "when": {
+          "projectFiles": [
+            ".winc/sftp.json",
+            ".vscode/sftp.json"
+          ]
+        }
+      },
+      {
+        "command": "main:liux.sftp.config",
+        "where": [
+          "project"
+        ],
+        "title": "%menu.config%",
+        "when": {
+          "projectFiles": [
+            ".winc/sftp.json",
+            ".vscode/sftp.json"
+          ]
+        }
+      }
+    ]
+  }
+}
