@@ -46,33 +46,33 @@
     "binaries": {
       "macos-arm64": {
         "url": "https://github.com/lx0758/Winc-Plugins/releases/download/sftp-v0.1.0/sftp-macos-arm64.zip",
-        "sha256": "5afa4f88d611b1e25996f0fe4ecdb27d442c7f279e759874c8ce80457f8d7bb0",
-        "size": 3817011
+        "sha256": "9da0a054374c1cf0a30f21947e5d86922063b5a54639037640b89c1db679c6c5",
+        "size": 3846985
       },
       "macos-x64": {
         "url": "https://github.com/lx0758/Winc-Plugins/releases/download/sftp-v0.1.0/sftp-macos-x64.zip",
-        "sha256": "1ebfb970efd6dffc3195312ba8080969213b2d26158e8c27f06ef345d41b8246",
-        "size": 4154343
+        "sha256": "fd401ce12466c5cae5cc0be2e261a43038d124fd95561059bb66140acc837e36",
+        "size": 4181430
       },
       "linux-arm64": {
         "url": "https://github.com/lx0758/Winc-Plugins/releases/download/sftp-v0.1.0/sftp-linux-arm64.zip",
-        "sha256": "787b6126a8355d524cfac8362a40d45c0f76b2b4e327b5d61ec936049adc9322",
-        "size": 4068334
+        "sha256": "1096e1189cd7b91933d00f3d8e3be511e124abcdaeafe86d244ced91fa625e8d",
+        "size": 4106533
       },
       "linux-x64": {
         "url": "https://github.com/lx0758/Winc-Plugins/releases/download/sftp-v0.1.0/sftp-linux-x64.zip",
-        "sha256": "c7c9d7dbeab833d66f5471aa61f401afee18474c9b7d57a309e3f22910cc521e",
-        "size": 4299687
+        "sha256": "aa5f8069a5f0a94a8402c98d12e90d6f6aa1d24c2a4d97037ceb2aff080c5cc5",
+        "size": 4344679
       },
       "windows-arm64": {
         "url": "https://github.com/lx0758/Winc-Plugins/releases/download/sftp-v0.1.0/sftp-windows-arm64.zip",
-        "sha256": "685f1b95b639231983308e1e630fef8c2e53ac90f8b1f8d007b3eccf3932f46a",
-        "size": 4020949
+        "sha256": "6f4e80cfb9d746268900f41478f4cb8a29036c77fd10121ffa625d1891cf6adb",
+        "size": 4060850
       },
       "windows-x64": {
         "url": "https://github.com/lx0758/Winc-Plugins/releases/download/sftp-v0.1.0/sftp-windows-x64.zip",
-        "sha256": "56df802cfa31e17dbde5b1e2362ba33ccd69cc78cef56623f02f37b55b7d4405",
-        "size": 4299221
+        "sha256": "1a8f4601bb69cd76fdba36670421b0d900593a7f409aaf5d44d1924d3a398c02",
+        "size": 4341226
       }
     }
   },
