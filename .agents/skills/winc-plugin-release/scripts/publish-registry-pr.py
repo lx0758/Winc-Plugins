@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 """Open or update a Winc Registry registration PR for one plugin.
 
-Uses the `gh` CLI with GH_TOKEN. The token must be able to fork/push the
-registry repository (normally the user's own fork) and open pull requests
-against the upstream registry. The script is reusable by other plugins in
-this repository: pass --plugin-dir/--version/--tag/--commit explicitly.
+Run manually as part of the project skill `.agents/skills/winc-plugin-release`
+after the user has explicitly authorized publishing and submitting the plugin.
+This script is NEVER invoked automatically by CI.
+
+Uses the `gh` CLI with the logged-in user's credentials. The token must be able
+to fork/push the registry repository (normally the user's own fork) and open
+pull requests against the upstream registry. Pass
+--plugin-dir/--version/--tag/--commit explicitly.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import pathlib
@@ -38,6 +43,66 @@ def toml_quote(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+def verify_release_artifacts(args: argparse.Namespace, plugin_dir: pathlib.Path) -> None:
+    """Ensure the pinned commit/tag/main.binaries match a public Release."""
+    release = gh_json(["api", f"repos/{args.source_repo}/releases/tags/{args.tag}"])
+    if not isinstance(release, dict) or release.get("draft") is not False:
+        raise SystemExit(
+            f"release {args.tag} is missing or still a draft; publish a public Release before updating Registry"
+        )
+    assets = {}
+    for asset in release.get("assets") or []:
+        if isinstance(asset, dict) and isinstance(asset.get("name"), str):
+            assets[asset["name"]] = asset
+    manifest_b64 = run(
+        [
+            "gh",
+            "api",
+            f"repos/{args.source_repo}/contents/{plugin_dir.as_posix()}/plugin.json?ref={args.commit}",
+            "--jq",
+            ".content",
+        ],
+        capture=True,
+    )
+    manifest = json.loads(base64.b64decode(manifest_b64).decode("utf-8"))
+    if manifest.get("version") != args.version:
+        raise SystemExit(
+            f"pinned commit {args.commit} has plugin version {manifest.get('version')}, expected {args.version}"
+        )
+    binaries = (manifest.get("main") or {}).get("binaries") or {}
+    if not isinstance(binaries, dict) or not binaries:
+        raise SystemExit(f"pinned commit {args.commit} does not contain main.binaries")
+    for target, info in binaries.items():
+        if not isinstance(info, dict):
+            raise SystemExit(f"invalid main.binaries entry for {target}")
+        url = str(info.get("url", ""))
+        marker = f"/releases/download/{args.tag}/"
+        if marker not in url:
+            raise SystemExit(f"main.binaries {target} URL does not point to {args.tag}: {url}")
+        name = url.rsplit("/", 1)[-1]
+        asset = assets.get(name)
+        if not asset:
+            raise SystemExit(f"release asset {name} is missing from {args.tag}")
+        if asset.get("state") not in (None, "uploaded"):
+            raise SystemExit(f"release asset {name} is not uploaded (state={asset.get('state')})")
+        if int(asset.get("size", -1)) != int(info.get("size", -2)):
+            raise SystemExit(
+                f"asset {name} size mismatch: release has {asset.get('size')}, manifest has {info.get('size')}"
+            )
+        digest = asset.get("digest")
+        if digest and digest != f"sha256:{info.get('sha256')}":
+            raise SystemExit(f"asset {name} SHA-256 mismatch: release has {digest}")
+    ref = gh_json(["api", f"repos/{args.source_repo}/git/ref/tags/{args.tag}"])
+    obj = ref.get("object", {}) if isinstance(ref, dict) else {}
+    while isinstance(obj, dict) and obj.get("type") == "tag":
+        tag_obj = gh_json(["api", f"repos/{args.source_repo}/git/tags/{obj.get('sha')}"])
+        obj = tag_obj.get("object", {}) if isinstance(tag_obj, dict) else {}
+    if obj.get("type") != "commit" or obj.get("sha") != args.commit:
+        raise SystemExit(
+            f"tag {args.tag} does not point to commit {args.commit} (found {obj.get('type')} {obj.get('sha')})"
+        )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plugin-dir", required=True, help="plugin directory, e.g. plugins/sftp")
@@ -49,6 +114,11 @@ def main() -> None:
     parser.add_argument("--run-url", default="")
     parser.add_argument("--author-name", default="")
     parser.add_argument("--author-github", default="")
+    parser.add_argument(
+        "--body-file",
+        default="",
+        help="optional Markdown file used as the PR body (recommended; see references/registry-pr-template.md)",
+    )
     args = parser.parse_args()
 
     if not os.environ.get("GH_TOKEN"):
@@ -70,6 +140,10 @@ def main() -> None:
     source_owner = args.source_repo.split("/", 1)[0]
     author_name = args.author_name or source_owner
     author_github = args.author_github or source_owner
+
+    # Refuse to touch the registry PR unless the pinned commit and all
+    # main.binaries assets correspond to a public, downloadable Release.
+    verify_release_artifacts(args, plugin_dir)
 
     # Configure git to authenticate with gh using GH_TOKEN.
     run(["gh", "auth", "setup-git"])
@@ -240,26 +314,32 @@ def main() -> None:
         release_url = (
             f"https://github.com/{args.source_repo}/releases/tag/{args.tag}"
         )
-        lines = [
-            f"## {title}",
-            "",
-            f"- Plugin ID: `{plugin_id}`",
-            f"- Version: `{args.version}`",
-            f"- Repository: `{args.source_repo}`",
-            f"- Path: `{plugin_dir.as_posix()}`",
-            f"- Commit: `{args.commit}`",
-            f"- Release: {release_url}",
-        ]
-        if args.run_url:
-            lines.append(f"- CI build: {args.run_url}")
-        lines += [
-            "",
-            "Generated by the plugin release workflow; `main.binaries` in the pinned commit",
-            "contains the release asset URLs, SHA-256 digests and sizes for all six targets.",
-            "See the plugin README for permissions and data-access details.",
-            "",
-        ]
-        body_path.write_text("\n".join(lines), encoding="utf-8")
+        if args.body_file:
+            provided = pathlib.Path(args.body_file)
+            if not provided.is_file():
+                raise SystemExit(f"PR body file not found: {provided}")
+            body_path.write_text(provided.read_text(encoding="utf-8"), encoding="utf-8")
+        else:
+            lines = [
+                f"## {title}",
+                "",
+                f"- Plugin ID: `{plugin_id}`",
+                f"- Version: `{args.version}`",
+                f"- Repository: `{args.source_repo}`",
+                f"- Path: `{plugin_dir.as_posix()}`",
+                f"- Commit: `{args.commit}`",
+                f"- Release: {release_url}",
+            ]
+            if args.run_url:
+                lines.append(f"- CI build: {args.run_url}")
+            lines += [
+                "",
+                "`main.binaries` in the pinned commit contains the release asset URLs,",
+                "SHA-256 digests and sizes for all targets. See the plugin README for",
+                "permissions and data-access details.",
+                "",
+            ]
+            body_path.write_text("\n".join(lines), encoding="utf-8")
 
         head = f"{fork_owner}:{branch}"
         if same_branch_pr is None:
@@ -285,32 +365,36 @@ def main() -> None:
                         number = pr.get("number")
                         url = pr.get("url", f"PR #{number}")
                         if isinstance(number, int):
+                            # Use REST directly: `gh pr reopen/edit` queries
+                            # organization fields that need extra token scopes.
                             run(
                                 [
                                     "gh",
-                                    "pr",
-                                    "reopen",
-                                    str(number),
-                                    "--repo",
-                                    args.registry_repo,
+                                    "api",
+                                    "--method",
+                                    "PATCH",
+                                    f"repos/{args.registry_repo}/pulls/{number}",
+                                    "-f",
+                                    "state=open",
                                 ]
                             )
                             same_branch_pr = {"number": number, "url": url}
                             break
         if same_branch_pr is not None:
             number = same_branch_pr["number"]
+            # `gh pr edit` uses GraphQL and fails for tokens without read:org;
+            # the REST PATCH endpoint only needs repo access.
             run(
                 [
                     "gh",
-                    "pr",
-                    "edit",
-                    str(number),
-                    "--repo",
-                    args.registry_repo,
-                    "--title",
-                    title,
-                    "--body-file",
-                    str(body_path),
+                    "api",
+                    "--method",
+                    "PATCH",
+                    f"repos/{args.registry_repo}/pulls/{number}",
+                    "-f",
+                    f"title={title}",
+                    "-F",
+                    f"body=@{body_path}",
                 ]
             )
             print(f"updated registry PR: {same_branch_pr['url']}")

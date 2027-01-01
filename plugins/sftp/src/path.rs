@@ -61,7 +61,7 @@ impl WsPath {
                 let mut path = std::path::PathBuf::from(root);
                 for part in rel
                     .split(['/', '\\'])
-                    .filter(|p| !p.is_empty() && *p != ".")
+                    .filter(|p| !p.is_empty() && *p != "." && *p != "..")
                 {
                     path.push(part);
                 }
@@ -227,12 +227,49 @@ pub fn remote_name(path: &str) -> String {
 
 /// Ensure a remote path is safe for mapping (no `..` segments escaping upwards).
 pub fn remote_is_safe(path: &str) -> Result<()> {
-    if path.split('/').any(|part| part == "..") {
+    if path.chars().any(|c| c.is_control()) || path.split(['/', '\\']).any(|part| part == "..") {
         return Err(AppError::new(format!(
-            "Remote path is not allowed to contain '..': {path}"
+            "Remote path is not allowed to contain control characters or '..': {path:?}"
         )));
     }
     Ok(())
+}
+
+/// Validate a single directory-entry name reported by a remote server. Rejects
+/// path separators, traversal components and empty names so it can be joined to
+/// a local directory without escaping it.
+pub fn validate_remote_entry_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.chars().any(|c| c.is_control())
+    {
+        return Err(AppError::new(format!(
+            "Remote entry has an unsafe name: {name:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Paths that must never be uploaded, downloaded or synced: the Git metadata
+/// directory (anywhere in the tree) and SFTP configuration files that may hold
+/// credentials.
+pub fn is_always_excluded(rel: &str) -> bool {
+    let rel = rel.replace('\\', "/");
+    let rel = rel.trim_start_matches('/');
+    let parts: Vec<&str> = rel
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    if parts.iter().any(|part| *part == ".git") {
+        return true;
+    }
+    matches!(
+        parts.as_slice(),
+        [.., ".winc", "sftp.json"] | [.., ".vscode", "sftp.json"]
+    )
 }
 
 /// Convert a local-looking relative path to a normalized slash path.
@@ -322,6 +359,36 @@ mod tests {
         assert_eq!(strip_context("app/src/main.py", "app"), "src/main.py");
         assert_eq!(normalize_context("./"), "");
         assert_eq!(normalize_context("/app/"), "app");
+    }
+
+    #[test]
+    fn unsafe_remote_paths_and_names() {
+        assert!(remote_is_safe("a/b.txt").is_ok());
+        assert!(remote_is_safe("a/../b.txt").is_err());
+        assert!(remote_is_safe("a\\..\\b").is_err());
+        assert!(validate_remote_entry_name("file.txt").is_ok());
+        assert!(validate_remote_entry_name("..").is_err());
+        assert!(validate_remote_entry_name("../evil").is_err());
+        assert!(validate_remote_entry_name("dir/name").is_err());
+        assert!(validate_remote_entry_name("").is_err());
+        assert!(validate_remote_entry_name("bad\r\nname").is_err());
+        assert!(validate_remote_entry_name("bad\u{7f}name").is_err());
+        assert!(remote_is_safe("a\nb").is_err());
+        let escaped = WsPath::Local("/work/app".into()).join_rel("../outside.txt");
+        assert_eq!(escaped.display(), "/work/app/outside.txt");
+    }
+
+    #[test]
+    fn always_excluded_paths() {
+        assert!(is_always_excluded(".git/config"));
+        assert!(is_always_excluded("nested/.git/HEAD"));
+        assert!(is_always_excluded(".winc/sftp.json"));
+        assert!(is_always_excluded(".vscode/sftp.json"));
+        assert!(is_always_excluded("workspace/.winc/sftp.json"));
+        assert!(is_always_excluded("workspace/.vscode/sftp.json"));
+        assert!(!is_always_excluded(".winc/other.json"));
+        assert!(!is_always_excluded("src/main.rs"));
+        assert!(!is_always_excluded("sftp.json"));
     }
 
     #[test]

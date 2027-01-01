@@ -553,6 +553,31 @@ impl AppState {
         if lower.contains("cannot connect") || lower.contains("connection refused") {
             return self.msg("无法连接服务器", "cannot connect to server");
         }
+        if lower.contains("host key")
+            || lower.contains("unknownkey")
+            || lower.contains("unknown server key")
+            || lower.contains("key verification")
+        {
+            return self.msg(
+                "SSH 主机密钥校验失败，请核对 known_hosts",
+                "SSH host key verification failed; check known_hosts",
+            );
+        }
+        if lower.contains("unsafe ssh")
+            || lower.contains("sshcustomparams")
+            || lower.contains("not allowed in sshcustomparams")
+        {
+            return self.msg(
+                "SSH 配置包含不安全的选项或主机名",
+                "SSH configuration contains an unsafe option or host",
+            );
+        }
+        if lower.contains("unsafe remote")
+            || lower.contains("not allowed to contain '..'")
+            || lower.contains("protected path")
+        {
+            return self.msg("远程路径不安全，已拒绝操作", "unsafe remote path rejected");
+        }
         if lower.contains("authentication failed") || lower.contains("auth failed") {
             return self.msg("认证失败", "authentication failed");
         }
@@ -592,16 +617,16 @@ impl AppState {
             );
         }
         self.msg(
-            "操作失败，详情见 SFTP 输出",
-            "operation failed (see SFTP Output)",
+            "操作失败，详情见插件输出",
+            "operation failed (see plugin output)",
         )
     }
 
     /// Report a failed operation: a short localized notification for the user
-    /// and the full technical detail in the SFTP Output log. Paths outside all
+    /// and the full technical detail in the plugin output log. Paths outside all
     /// configured contexts (方案 A) get only a quiet, concise hint.
     pub fn notify_failure(&self, zh_title: &str, en_title: &str, err: &AppError) {
-        // Technical detail always goes to the SFTP Output log.
+        // Technical detail always goes to the plugin output log (stderr -> Winc output).
         self.log("error", format!("{en_title}: {}", err.0));
         if err.is_context_mismatch() {
             let hint = self.msg(

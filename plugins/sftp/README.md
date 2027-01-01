@@ -11,12 +11,12 @@ A Winc code plugin that brings the familiar VS Code `sftp.json` workflow to [Win
 
 - **Protocols**: SFTP (SSH), plain FTP, FTPS — explicit (`secure: true`), control-channel-only (`secure: "control"`), implicit (`secure: "implicit"`) and `protocol: "ftps"` alias; plus the compatible `protocol: "local"` backend.
 - **SFTP authentication**: password, private key + passphrase (string or prompt), ssh-agent, keyboard-interactive (boolean prompt or preset answer array), `~/.ssh/config` lookup, `algorithms` overrides, multi-hop `hop` jump hosts (each hop's private key is read from the previous hop's filesystem).
-- **Transfers**: upload/download active file, active folder, project, file/folder context actions, Force variants, upload changed Git files, upload on save, watcher auto upload/delete, temporary-file/atomic uploads, `filePerm`/`dirPerm`, timestamp/mode preservation, symlink copying, concurrency and cancel.
+- **Transfers**: upload/download active file, active folder, project, file/folder context actions, Force variants, upload changed Git files, upload on save, watcher auto upload/delete, temporary-file/atomic uploads, `filePerm`/`dirPerm`, timestamp/mode preservation, symlink copying, concurrency and cancel; downloads over 16 MiB are supported.
 - **Sync**: Local → Remote, Remote → Local, both directions, with mtime/size comparison, `remoteTimeOffsetInHours`, `delete` (with confirmation), `skipCreate`, `ignoreExisting`, `update`.
 - **Remote explorer**: on-demand browser page using Winc’s native tree (aligned rows, folder indentation, keyboard navigation) with lazy directory loading, selected-item action bar, double-click open, drag-and-drop upload, diff with local, open remote file (Edit in Local or read-only View Content; View Content downloads to a temporary file in the system cache directory and opens it read-only in the editor, without writing to the workspace), refresh, create file/folder and pagination for large directories.
 - **Lightweight activation**: the manifest does not declare `main.documents`. No background process starts until you actually use SFTP in a project; the process then stays alive through its `winc/watchFiles` subscription while a config exists. The status bar shows the current work state (Idle/Uploading/Downloading/Syncing/Deleting). In projects without `.winc/sftp.json` / `.vscode/sftp.json`, no SFTP menu entries appear.
-- **Settings**: `debug`, `printDebugLog`, `downloadWhenOpenInRemoteExplorer`.
-- **Logs**: notifications, status bar state and an “SFTP Output” page.
+- **Settings**: `debug`, `downloadWhenOpenInRemoteExplorer`.
+- **Logs**: notifications and status bar state; error/info/transfer logs are written to stderr and shown in Winc's built-in read-only “View Output” tab (「SFTP」 Output, with line numbers), including detailed connection/transfer logs when `debug` is enabled.
 
 ## Install for development
 
@@ -55,7 +55,7 @@ Create `.winc/sftp.json` in your project (command **SFTP: Config**), for example
     "skipCreate": false,
     "ignoreExisting": false,
     "update": true
-  },
+  }
 }
 ```
 
@@ -80,6 +80,20 @@ The manifest requests the minimum:
 - **process permission for `ssh`**, used only by Open SSH in Terminal via `winc/openTerminal` (requires Winc's terminal module to be enabled);
 - **no `terminals` permission**: the plugin only opens/controls its own SSH terminal and never calls `winc/listTerminals` or `winc/pasteTerminalText`, so it does not need access to other terminal tabs.
 
+## Security and data integrity
+
+- **SSH host keys**: every SFTP connection (including each `hop`) is verified against `~/.ssh/known_hosts`; unknown keys show their SHA-256 fingerprint and require confirmation before being saved, and mismatched recorded keys are rejected. Background tasks never auto-trust unknown keys.
+- **Remote path safety**: server-supplied file names and remote paths reject `..`, path separators and NUL so downloads, sync, cache writes and deletions cannot escape the local workspace.
+- **SSH terminal arguments (allowlist)**: `host` must be a plain hostname/IP (no leading `-`, whitespace or `@`); `sshCustomParams` only accepts allowlisted `-o` options (`ConnectTimeout`, `ConnectionAttempts`, `ServerAliveInterval`, `ServerAliveCountMax`, `TCPKeepAlive`, `Compression`, `PreferredAuthentications`, `PubkeyAuthentication`, `PasswordAuthentication`, `KbdInteractiveAuthentication`, `IdentitiesOnly`, `LogLevel`) and a small set of safe flags; quote/backslash tricks, `-I`, `SmartcardDevice`, `PKCS11Provider`, `SecurityKeyProvider`, `ProxyCommand`, `Include` etc. are rejected.
+- **Config path validation**: `host`, `remotePath`, `context` and `hop` reject control characters; `remotePath`/`context` reject `..` segments; hop ports must be 1..=65535 and interactive-auth arrays must contain strings only.
+- **Always excluded paths**: Upload All, folder upload, dragged folders, sync, watchers and Upload Git Changes always skip `.git/`, `.winc/sftp.json` and `.vscode/sftp.json` (including nested copies), so credential-bearing configs are never uploaded.
+- **Sync safety**: a failed remote listing for the sync root or in Remote→Local (including permission denied and a mistyped `remotePath`) always aborts instead of being treated as empty; only explicit missing subdirectories in Local→Remote/Both may be treated as empty for creation. Type conflicts only replace the target side (Remote→Local never deletes remote files), and conflict deletions run before transfers; with `delete` off only necessary target-side replacements occur.
+- **Downloads and symlinks**: folder downloads map remote files through the folder's context-relative path; remote symlink targets must be relative and stay inside the sync root, are created at a temporary path before replacing existing files, and failures keep existing local files; files over 16 MiB bypass the `winc/writeFile` limit with an atomic local write restricted to workspace/cache roots.
+- **Temp files and Git changes**: temporary uploads use unique sibling temp names; Upload Changed Files parses `git status -z` so paths with spaces, quotes and non-ASCII characters work; files deleted or old paths renamed in Git have their remote counterparts deleted only after confirmation (default cancel; see note below).
+- **Overwrite protection**: Edit Configuration opens an existing malformed config instead of overwriting it with the template; New File / New Folder asks before replacing an existing remote target and defaults to cancel.
+- **Encoding preservation**: the unsaved editor buffer is used only when the on-disk file is valid UTF-8 text; GBK, UTF-16 and other non-UTF-8 files are uploaded as their original disk bytes.
+- **Connection robustness**: FTP/FTPS reconnects and retries once when the server closes the control connection; remote explorer actions use the currently selected configuration in multi-config projects.
+
 ## How activation and visibility work
 
 - The remote explorer is a **normal tab page** with no sidebar icon button. Right-click the folder corresponding to a configuration (`context` directory or a child) and choose **`SFTP: Remote Explorer`**; the plugin calls `winc/showPage` to open and target that configuration.
@@ -94,9 +108,7 @@ The manifest requests the minimum:
   - **File**: Upload, Download, Force Upload, Force Download, Diff with Remote (resolved from the file's configuration).
   - **Folder**: Upload, Download, Sync, plus configuration-level actions: `SFTP: Remote Explorer`, `SFTP: Upload Changed Files`, `SFTP: Open SSH Terminal`, `SFTP: Test Connection` (resolved from the clicked path's configuration; opening SSH terminal for a non-SFTP configuration shows a clear error).
   - **Project** (global / traversal): `SFTP: Edit Configuration`, Upload/Download Project, `SFTP: Upload Changed Files` (iterates all configurations and checks only each configuration's local `context` directory for Git changes), three Sync directions, Cancel All Transfers.
-- **SFTP Commands page** (`page:liux.sftp.actions`): context-free global action buttons (config, upload/download, sync, changed files, cancel, auto-upload toggle, refresh remote), also in the command palette.
-- **Remote explorer** (`page:liux.sftp.remote`): opened from folder menu `SFTP: Remote Explorer`; header configuration selector when multiple configs exist, path, refresh/upload/new file/new folder; native tree with expand/collapse, selection and keyboard navigation; selected-item action bar (download/open/diff/delete, upload-to-folder for directories); inline confirm bars; drag-and-drop local files onto the page (uploads to the selected folder or remote root); pagination via “Show more”.
-- **SFTP Output page** (`page:liux.sftp.log`): connection/transfer log (debug details when enabled).
+- **Remote explorer** (`page:liux.sftp.remote`, tab title `Remote Explorer` without an `SFTP` prefix): opened from folder menu `SFTP: Remote Explorer`; header configuration selector when multiple configs exist, path, refresh/upload/new file/new folder; native tree with expand/collapse, selection and keyboard navigation; selected-item action bar (download/open/diff/delete, upload-to-folder for directories); inline confirm bars; drag-and-drop local files onto the page (uploads to the selected folder or remote root); pagination via “Show more”.
 - **Status bar**: persistent work-state indicator (Idle / Uploading / Downloading / Syncing / Deleting); clicking it opens the remote explorer where `winc/showPage` is supported. The plugin stays resident in configured projects via a file-watch subscription.
 
 ### Differences from the VS Code extension
@@ -107,6 +119,8 @@ The manifest requests the minimum:
 - Local Winc workspaces only; in Winc SSH remote workspaces the runtime does not enable the plugin (no config/status/watcher, actions rejected, pages show a local-workspace-only notice); manifest-level limiting awaits Winc issue #3514.
 - FTP cannot copy symlinks, and `SITE CHMOD`/`MFMT` are best-effort and degrade with a log line when the server refuses them.
 - Emoji/pictographic names, file names containing newlines or path traversal segments are rejected or sanitized.
+- Upload Changed Files (project/folder menus) also deletes remote counterparts of Git deletions and old paths of Git renames after a confirmation prompt; cancelling keeps all remote files.
+- Folder downloads from the remote explorer reject symlink targets outside the sync directory and keep existing local files on rejection/failure.
 
 
 ### Makefile
@@ -148,13 +162,35 @@ The test harness requires `paramiko` (system package or `pip install --target` a
 The plugin lives at `plugins/sftp/` and follows the Winc plugin repository layout. GitHub Actions workflow (`.github/workflows/sftp.yml`):
 
 - **Pull requests**: changes to `plugins/sftp/**` or the related CI script/workflow run `scripts/check-locales.py`, `cargo test --locked`, `cargo build --release --locked` and `winc plugin check` on Ubuntu x64; the build matrix compiles the four Linux/Windows targets on native runners while both macOS x64/arm64 targets are cross-compiled sequentially on one `macos-latest` Apple Silicon runner (avoiding two scarce ARM64 runner slots), packaging `sftp-<platform>.zip` for each target (the ZIP root contains `winc-sftp` / `winc-sftp.exe` directly, matching Winc's unpack into `.winc-bin`).
-- **Automatic release (no manual tag)**: bump `version` in `plugins/sftp/plugin.json`, update `CHANGELOG.md` and push `master`. Master pushes only listen to `plugins/sftp/plugin.json` (ordinary source/docs pushes do not trigger the full build), so a version change triggers the workflow and builds the six platform ZIPs; if tag `sftp-v<version>` does not exist, the `release` job runs `plugins/sftp/scripts/update-binaries.py` to write `main.binaries` (URL `https://github.com/lx0758/Winc-Plugins/releases/download/sftp-v<version>/sftp-<platform>.zip`, SHA-256 and size), commits `plugin.json` back to `master` with `[skip ci]`, then creates tag `sftp-v<version>` on that auto-commit and creates the GitHub Release with all six ZIPs. The tag therefore always points to the commit containing `main.binaries`; when the tag already exists, the release job skips and asks you to bump the version. When Winc installs/updates the plugin from Git, it downloads the ZIP for the local platform, verifies its size and SHA-256 and unpacks it into `.winc-bin/`.
-- Committing `plugin.json` and creating the tag require **Settings → Actions → General → Workflow permissions → Read and write permissions**; build/release uses the built-in `github.token`. After a successful release, the `registry-pr` job uses repository secret `GHP_TOKEN` to automatically create or update the `DEEIX-AI/winc-registry` registration PR (PAT must be able to push your fork); when the tag already exists (release skipped), `workflow_dispatch` (or a `plugin.json` push) still runs it to create/update the PR and skips when already up to date. Alternatively, download the Release assets and run the script manually:
+- **Automatic release (no manual tag, requires explicit user authorization)**: after explicit user authorization, bump `version` in `plugins/sftp/plugin.json`, update `CHANGELOG.md` and push `master`. Master pushes only listen to `plugins/sftp/plugin.json` (ordinary source/docs pushes do not trigger the full build), so a version change triggers the workflow and builds the six platform ZIPs; if tag `sftp-v<version>` does not exist, the `release` job runs `plugins/sftp/scripts/update-binaries.py` to write `main.binaries` (URL `https://github.com/lx0758/Winc-Plugins/releases/download/sftp-v<version>/sftp-<platform>.zip`, SHA-256 and size), commits `plugin.json` back to `master` with `[skip ci]`, then creates tag `sftp-v<version>` on that auto-commit and creates the GitHub Release with all six ZIPs. The tag therefore always points to the commit containing `main.binaries`; when the tag already exists, the release job skips and asks you to bump the version. When Winc installs/updates the plugin from Git, it downloads the ZIP for the local platform, verifies its size and SHA-256 and unpacks it into `.winc-bin/`.
+- Committing `plugin.json` and creating the tag require **Settings → Actions → General → Workflow permissions → Read and write permissions**; build/release uses the built-in `github.token`. The workflow only builds and creates the GitHub Release and **never creates a Winc Registry PR automatically**. After explicit user authorization, use the project skill `.agents/skills/winc-plugin-release/SKILL.md` to run its bundled script for the Registry PR with the locally logged-in `gh` CLI (the `GHP_TOKEN` secret is no longer needed). Alternatively, download the Release assets and run the script manually:
   `python3 plugins/sftp/scripts/update-binaries.py --tag sftp-v0.1.0 --dir <zip directory> --repo lx0758/Winc-Plugins`.
+
+### Winc Registry registration
+
+The SFTP plugin is registered as `plugins/liux.sftp.toml` in Winc Registry; it is created or updated manually after user authorization via the project skill `.agents/skills/winc-plugin-release/SKILL.md` (CI never creates Registry PRs automatically):
+
+```toml
+repository = "lx0758/Winc-Plugins"
+owner_id = 9001145
+repository_id = 1517953349
+categories = ["tools"]
+path = "plugins/sftp"
+version = "<version>"
+commit = "<full commit SHA containing main.binaries>"
+
+[[authors]]
+name = "liux"
+github = "lx0758"
+```
+
+- `path` is always `plugins/sftp`; `version` must match `plugin.json`.
+- `commit` is the commit SHA containing the complete `main.binaries` that tag `sftp-v<version>` points to.
+- Registry checks each plugin directory independently: only changes under `plugins/sftp/` require bumping the SFTP version; other plugins are unaffected.
 
 ## Data access
 
-This plugin only reads and writes files in the open workspace and the configured remote server (SFTP/FTP/FTPS). It reads the SFTP configuration (`.winc/sftp.json` / `.vscode/sftp.json`), optional private keys / SSH config files and credentials you enter; credentials stay in memory for the life of the plugin process and are never written to disk or logs. It starts `git` and `ssh` only for the explicit Git-changes upload and Open SSH in Terminal actions. No telemetry or external data is collected.
+This plugin only reads and writes files in the open workspace and the configured remote server (SFTP/FTP/FTPS). It reads the SFTP configuration (`.winc/sftp.json` / `.vscode/sftp.json`), optional private keys / SSH config files and credentials you enter; credentials stay in memory for the life of the plugin process and are never written to disk or logs. It writes `~/.ssh/known_hosts` only when you confirm trusting an unknown SSH host key. It starts `git` and `ssh` only for the explicit Git-changes upload and Open SSH in Terminal actions. No telemetry or external data is collected.
 
 ## License and third-party notices
 

@@ -1,4 +1,4 @@
-//! Page rendering and UI event handling for the remote explorer, log and actions pages.
+//! Page rendering and UI event handling for the remote explorer page.
 
 use crate::backend::FileKind;
 use crate::config::Config;
@@ -520,6 +520,17 @@ fn build_tree_items(
     items
 }
 
+async fn active_remote_context(
+    state: &Arc<AppState>,
+    allow_prompt: bool,
+) -> Result<transfer::TransferContext, crate::error::AppError> {
+    let loaded = state.load_config(false).await?.ok_or_else(|| {
+        crate::error::AppError::new("SFTP configuration not found (.winc/sftp.json)")
+    })?;
+    let index = state.active_entry_index(&loaded);
+    transfer::context_for_entry(state, index, allow_prompt).await
+}
+
 fn selected_dir(state: &AppState) -> Option<String> {
     let selected = state.remote_ui.lock().unwrap().selected.clone()?;
     (entry_kind(state, &selected) == Some(FileKind::Dir)).then_some(selected)
@@ -760,7 +771,7 @@ pub fn handle_remote_drop(
     __rt.spawn(async move {
         let dir = match target {
             Some(path) => path,
-            None => match transfer::context_for_entry(&state, 0, true).await {
+            None => match active_remote_context(&state, true).await {
                 Ok(ctx) => ctx.remote_root,
                 Err(err) => {
                     state.notify_failure("上传失败", "upload failed", &err);
@@ -1015,7 +1026,7 @@ fn spawn_upload_to_dir(state: &Arc<AppState>, target_dir: Option<String>) {
         };
         let dir = match target_dir {
             Some(dir) => dir,
-            None => match transfer::context_for_entry(&state, 0, true).await {
+            None => match active_remote_context(&state, true).await {
                 Ok(ctx) => ctx.remote_root,
                 Err(err) => {
                     state.notify_failure("上传失败", "upload failed", &err);
@@ -1066,7 +1077,7 @@ fn spawn_new_entry(state: &Arc<AppState>, is_dir: bool) {
                 return;
             }
         };
-        let ctx = match transfer::context_for_entry(&state, 0, true).await {
+        let ctx = match active_remote_context(&state, true).await {
             Ok(ctx) => ctx,
             Err(err) => {
                 state.notify_failure("新建失败", "create failed", &err);
@@ -1112,148 +1123,4 @@ fn spawn_new_entry(state: &Arc<AppState>, is_dir: bool) {
         end_remote_busy(&state);
         render_remote(&state).await;
     });
-}
-
-// ---------------------------------------------------------------------------
-// Log page and actions page
-// ---------------------------------------------------------------------------
-
-fn format_time(seconds: u64) -> String {
-    let rem = seconds % 86_400;
-    format!("{:02}:{:02}:{:02}", rem / 3600, (rem % 3600) / 60, rem % 60)
-}
-
-pub fn render_log(state: &Arc<AppState>) {
-    let Some(host) = state.host() else {
-        return;
-    };
-    let tabs = state.log_tabs.lock().unwrap().clone();
-    let entries = state.log.lock().unwrap().clone();
-    let mut lines: Vec<Value> = Vec::new();
-    if entries.is_empty() {
-        lines.push(json!({"type":"text","muted":true,"text":host.tr("log.empty")}));
-    }
-    for entry in entries.iter().rev().take(300).rev() {
-        lines.push(json!({
-            "type": "text",
-            "mono": true,
-            "tone": if entry.level == "error" { "error" } else if entry.level == "warn" { "warning" } else { "default" },
-            "text": format!("{} [{}] {}", format_time(entry.seconds), entry.level, entry.message)
-        }));
-    }
-    let nodes = vec![json!({
-        "type": "box",
-        "id": "log-root",
-        "grow": true,
-        "gap": 8,
-        "children": [
-            json!({"type":"box","direction":"row","gap":6,"children":[
-                json!({"type":"heading","text": host.tr("page.log")}),
-                json!({"type":"button","id":"log-refresh","icon":"winc:refresh","compact":true,"subtle":true,"text":"","tooltip": host.tr("log.refresh")}),
-                json!({"type":"button","id":"log-clear","icon":"winc:delete","compact":true,"subtle":true,"text":"","tooltip": host.tr("log.clear")})
-            ]}),
-            json!({"type":"separator"}),
-            json!({"type":"box","gap":2,"children":lines})
-        ]
-    })];
-    for tab in tabs {
-        host.notify("winc/render", json!({"page":"log","tab":tab,"nodes":nodes}));
-    }
-}
-
-pub fn render_actions(state: &Arc<AppState>) {
-    let Some(host) = state.host() else {
-        return;
-    };
-    let tabs = state.action_tabs.lock().unwrap().clone();
-    if state.workspace_is_remote() {
-        let nodes = vec![json!({
-            "type": "box",
-            "id": "actions-root",
-            "gap": 8,
-            "children": [
-                json!({"type":"heading","text": host.tr("page.actions")}),
-                json!({"type":"text","muted":true,"text": state.msg(
-                    "SFTP 插件仅支持本地工作区，不支持 Winc SSH 远程工作区",
-                    "SFTP plugin only supports local workspaces, not Winc SSH remote workspaces"
-                )})
-            ]
-        })];
-        for tab in tabs {
-            host.notify(
-                "winc/render",
-                json!({"page":"actions","tab":tab,"nodes":nodes}),
-            );
-        }
-        return;
-    }
-    let actions: &[&str] = &[
-        "config",
-        "upload-active-file",
-        "download-active-file",
-        "upload-active-folder",
-        "download-active-folder",
-        "upload-project",
-        "download-project",
-        "force-upload",
-        "force-download",
-        "upload-changed-files",
-        "sync-local-to-remote",
-        "sync-remote-to-local",
-        "sync-both-directions",
-        "cancel-all-transfers",
-        "toggle-auto-upload",
-        "refresh-remote",
-    ];
-    let mut buttons = Vec::new();
-    for action in actions {
-        let key = format!("action.{action}");
-        let label = host.tr(&key);
-        let text = if label == key {
-            (*action).to_owned()
-        } else {
-            label.to_owned()
-        };
-        buttons.push(json!({
-            "type": "button",
-            "id": format!("act-{action}"),
-            "text": text,
-            "subtle": true
-        }));
-    }
-    let nodes = vec![json!({
-        "type": "box",
-        "id": "actions-root",
-        "grow": true,
-        "gap": 10,
-        "children": [
-            json!({"type":"heading","text": host.tr("page.actions")}),
-            json!({"type":"text","muted":true,"text": host.tr("actions.hint")}),
-            json!({"type":"separator"}),
-            json!({"type":"box","gap":6,"children":buttons})
-        ]
-    })];
-    for tab in tabs {
-        host.notify(
-            "winc/render",
-            json!({"page":"actions","tab":tab,"nodes":nodes}),
-        );
-    }
-}
-
-pub fn handle_log_click(state: &Arc<AppState>, id: &str) {
-    match id {
-        "log-refresh" => render_log(state),
-        "log-clear" => {
-            state.log.lock().unwrap().clear();
-            render_log(state);
-        }
-        _ => {}
-    }
-}
-
-pub fn handle_actions_click(state: &Arc<AppState>, id: &str) -> Option<String> {
-    let action = id.strip_prefix("act-")?;
-    let _ = state;
-    Some(action.to_owned())
 }

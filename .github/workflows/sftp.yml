@@ -11,32 +11,29 @@
 # - push master 只监听 plugins/sftp/plugin.json（发版时改 version 必然命中），
 #   普通源码/文档 push 不触发 6 平台构建；PR 改动 plugins/sftp/** 会跑校验+构建但不发布；
 # - 自动回写 plugin.json 的提交带 [skip ci]，不会形成循环；
-# - workflow_dispatch 用于手动补发 Registry PR 或验证工作流/脚本改动。
+# - workflow_dispatch 用于手动验证工作流/脚本改动或重跑构建（tag 已存在时 release 会跳过）；
+# - 本工作流只负责构建与创建 GitHub Release，不会自动创建或更新 Winc Registry PR；
+#   收录/更新 Registry PR 由用户在明确授权后通过项目技能 `.agents/skills/winc-plugin-release`
+#   手动执行（见该技能的 SKILL.md）。
 #
 # 发版流程（不需要手动打 tag）：
 # 1. 修改 plugins/sftp/plugin.json 的 version 并更新 CHANGELOG，提交到 master；
+#    Agent 在用户明确授权前 MUST NOT 执行发版步骤（见仓库根 AGENTS.md）；
 # 2. push master（plugin.json 变化）触发 test + build + macos，生成 6 个平台 ZIP；
 # 3. release job 在该版本 tag 尚不存在时：
 #    - 计算 ZIP 的 sha256/size 写入 plugin.json 的 main.binaries；
 #    - 以带 [skip ci] 的提交把 plugin.json 更新推回 master；
 #    - 在该提交（即包含 main.binaries 的自动提交）上创建 tag sftp-v<version>
 #      并创建 GitHub Release、上传 6 个 ZIP；
-# 4. registry-pr job 使用 Repository secret `GHP_TOKEN` 向 DEEIX-AI/winc-registry
-#    提交/更新收录 PR（首次会自动 fork，分支固定为 plugin/<plugin id>）；创建前会
-#    检查上游是否已登记相同 version/commit（相同则跳过，同版本不同 commit 报错要求
-#    升版）以及其他分支打开的同文件 PR（冲突则报错避免重复）；tag 已存在时可通过
-#    workflow_dispatch（或包含 plugin.json 的 push）运行该 job 补齐/更新 PR；
-# 5. 若 sftp-v<version> 已存在，release job 跳过发布并提示先升版本（文档/CI 修改可用
-#    [skip ci] 提交避免无意义构建）；registry-pr 仍会用该 tag 指向的提交同步 PR。
+# 4. 若 sftp-v<version> 已存在，release job 跳过发布并提示先升版本（文档/CI 修改可用
+#    [skip ci] 提交避免无意义构建）；需要提交/更新 Winc Registry 时，使用项目技能
+#    winc-plugin-release 手动执行脚本（脚本会检查上游重复/版本冲突/其他分支 PR）。
 #
 # 权限与令牌：
 # - test/build/macos/release 使用内置 ${{ github.token }}；
 # - 仓库 Settings → Actions → General → Workflow permissions 需允许
 #   Read and write permissions（release job 已显式申请 contents: write）；
-# - 由 GITHUB_TOKEN 推送的 main.binaries 提交带 [skip ci]，不会再次触发本工作流；
-# - registry-pr 需要 Repository secret `GHP_TOKEN`（PAT）：能创建/推送自己名下的
-#   winc-registry fork 并向 DEEIX-AI/winc-registry 创建/更新 PR（通常为经典 PAT 的
-#   repo 权限，或覆盖该 fork 的 fine-grained PAT Contents+Pull requests 写权限）。
+# - 由 GITHUB_TOKEN 推送的 main.binaries 提交带 [skip ci]，不会再次触发本工作流。
 
 name: SFTP plugin
 
@@ -49,12 +46,11 @@ on:
     paths:
       - 'plugins/sftp/plugin.json'
   pull_request:
-    # PR 阶段对插件源码/脚本/工作流改动做完整校验与构建（不发布）。
+    # PR 阶段对插件源码/工作流改动做完整校验与构建（不发布）。
     paths:
       - 'plugins/sftp/**'
-      - '.github/scripts/publish-registry-pr.py'
       - '.github/workflows/sftp.yml'
-  # 手动触发：可用于补发/同步 Registry PR，或验证工作流/脚本改动。
+  # 手动触发：验证工作流改动或重跑构建（不创建或更新 Winc Registry PR）。
   workflow_dispatch:
 
 permissions:
@@ -218,11 +214,6 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
-    outputs:
-      tag: ${{ steps.manifest.outputs.tag }}
-      version: ${{ steps.manifest.outputs.version }}
-      commit: ${{ steps.manifest.outputs.commit }}
-      released: ${{ steps.manifest.outputs.released }}
     steps:
       # 发版后要把包含 main.binaries 的提交推送到 master，并在该提交上打 tag，
       # 因此这里检出分支而不是手动 tag。
@@ -247,11 +238,6 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           if git ls-remote --tags --exit-code origin "refs/tags/$TAG" >/dev/null 2>&1; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "released=false" >> "$GITHUB_OUTPUT"
-            # 取 tag 指向的提交（兼容轻量 tag/附注 tag），供 workflow_dispatch
-            # 手动补发 Registry PR 时使用。
-            TAG_COMMIT=$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}" | tail -n 1 | awk '{print $1}')
-            echo "commit=$TAG_COMMIT" >> "$GITHUB_OUTPUT"
             echo "::notice::Tag $TAG already exists; skip release. Bump version in plugins/sftp/plugin.json to release again (or add [skip ci] for docs-only commits)."
             exit 0
           fi
@@ -279,7 +265,6 @@ jobs:
           fi
           # 后续 tag 与 Release 必须指向这笔包含 main.binaries 的提交。
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          echo "released=true" >> "$GITHUB_OUTPUT"
       - name: Create tag and GitHub Release at binaries commit
         if: steps.manifest.outputs.skip != 'true'
         env:
@@ -302,41 +287,3 @@ jobs:
             --title "$TAG" \
             --generate-notes
           echo "Created tag and release $TAG at $TARGET"
-
-  # 自动向 Winc Registry 提交/更新收录 PR：
-  # - 只要 release job 产出了本次版本的 commit/tag 就运行：新 release 成功时会跑，
-  #   tag 已存在（push master 或 workflow_dispatch）时也会跑；脚本在注册文件已经
-  #   与上游一致时会直接跳过，不会重复创建 PR；
-  # - 使用 Repository secret GHP_TOKEN（不能使用内置 github.token，因为它不能
-  #   操作其他仓库）；脚本会自动 fork DEEIX-AI/winc-registry 到 token 用户下，
-  #   在分支 plugin/liux.sftp 上更新注册文件；已有打开的 PR 会原地更新；
-  # - 创建前会检查上游是否已有相同 version/commit（相同跳过、同版不同 commit 报错），
-  #   以及其他分支打开的同文件 PR（报错避免重复）；
-  # - 后续插件复制本 job 时，只需要改 --plugin-dir（以及必要的注册信息）。
-  registry-pr:
-    needs: [release]
-    if: needs.release.outputs.commit != ''
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: master
-      - name: Check registry token
-        env:
-          GHP_TOKEN: ${{ secrets.GHP_TOKEN }}
-        run: |
-          # GHP_TOKEN 需能推送自己的 winc-registry fork 并向 DEEIX-AI/winc-registry
-          # 创建/更新 PR（经典 PAT 的 repo 权限，或覆盖 fork 的 fine-grained PAT）。
-          if [ -z "${GHP_TOKEN:-}" ]; then
-            echo "::error::Repository secret GHP_TOKEN is missing; add a PAT that can fork/push lx0758/winc-registry and open PRs."
-            exit 1
-          fi
-      - name: Create or update Winc Registry PR
-        env:
-          GH_TOKEN: ${{ secrets.GHP_TOKEN }}
-          GITHUB_ACTOR: ${{ github.actor }}
-          GITHUB_ACTOR_ID: ${{ github.actor_id }}
-        run: |
-          python3 .github/scripts/publish-registry-pr.py             --plugin-dir plugins/sftp             --version "${{ needs.release.outputs.version }}"             --tag "${{ needs.release.outputs.tag }}"             --commit "${{ needs.release.outputs.commit }}"             --registry-repo DEEIX-AI/winc-registry             --source-repo "${{ github.repository }}"             --run-url "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"

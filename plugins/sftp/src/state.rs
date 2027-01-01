@@ -43,21 +43,6 @@ pub struct ConfigState {
 pub struct WsState {
     #[serde(default)]
     pub active_entry: Option<usize>,
-    #[serde(default)]
-    pub auto_upload_enabled: Option<bool>,
-}
-
-impl WsState {
-    pub fn auto_upload_enabled(&self) -> bool {
-        self.auto_upload_enabled.unwrap_or(true)
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct LogEntry {
-    pub seconds: u64,
-    pub level: &'static str,
-    pub message: String,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -98,6 +83,8 @@ impl RemoteUiState {
         self.last_click = None;
         self.loading.clear();
         self.error = None;
+        self.pending_open = None;
+        self.pending_delete = None;
     }
 }
 
@@ -111,9 +98,6 @@ pub struct AppState {
     pub secrets: Mutex<HashMap<String, String>>,
     pub connections: tokio::sync::Mutex<HashMap<String, Arc<dyn RemoteBackend>>>,
     pub remote_ui: Mutex<RemoteUiState>,
-    pub log: Mutex<Vec<LogEntry>>,
-    pub log_tabs: Mutex<Vec<u64>>,
-    pub action_tabs: Mutex<Vec<u64>>,
     pub transfer: Mutex<TransferStats>,
     pub cancel_generation: AtomicU64,
     pub save_debounce: Mutex<HashMap<String, u64>>,
@@ -141,9 +125,6 @@ impl AppState {
             secrets: Mutex::new(HashMap::new()),
             connections: tokio::sync::Mutex::new(HashMap::new()),
             remote_ui: Mutex::new(RemoteUiState::default()),
-            log: Mutex::new(Vec::new()),
-            log_tabs: Mutex::new(Vec::new()),
-            action_tabs: Mutex::new(Vec::new()),
             transfer: Mutex::new(TransferStats::default()),
             cancel_generation: AtomicU64::new(0),
             save_debounce: Mutex::new(HashMap::new()),
@@ -217,22 +198,10 @@ impl AppState {
     }
 
     pub fn debug_enabled(&self) -> bool {
-        let settings = self.settings.read().unwrap();
-        settings
-            .get("debug")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-            || settings
-                .get("printDebugLog")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-    }
-
-    pub fn print_debug_enabled(&self) -> bool {
         self.settings
             .read()
             .unwrap()
-            .get("printDebugLog")
+            .get("debug")
             .and_then(Value::as_bool)
             .unwrap_or(false)
     }
@@ -246,30 +215,27 @@ impl AppState {
             .unwrap_or(true)
     }
 
+    /// Write a log line to stderr; Winc captures plugin stderr per process run
+    /// and exposes it in the built-in read-only plugin output tab.
     pub fn log(&self, level: &'static str, message: impl Into<String>) {
         let message = message.into();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let mut log = self.log.lock().unwrap();
-        log.push(LogEntry {
-            seconds: now,
+        let rem = now % 86_400;
+        eprintln!(
+            "[sftp] {:02}:{:02}:{:02} [{}] {}",
+            rem / 3600,
+            (rem % 3600) / 60,
+            rem % 60,
             level,
-            message,
-        });
-        if log.len() > 400 {
-            let overflow = log.len() - 400;
-            log.drain(0..overflow);
-        }
+            message
+        );
     }
 
     pub fn debug_log(&self, message: impl Into<String>) {
         if self.debug_enabled() {
-            let message = message.into();
-            if self.print_debug_enabled() {
-                eprintln!("[sftp][debug] {message}");
-            }
             self.log("debug", message);
         }
     }
@@ -327,6 +293,30 @@ impl Prompter for HostPrompter {
         let host = self.state.host()?;
         let _guard = self.state.prompt_lock.lock().await;
         wapi::show_input(&host, title, placeholder, password).await
+    }
+
+    async fn confirm(&self, title: &str, message: &str, yes: &str, no: &str) -> bool {
+        if !self.allow {
+            return false;
+        }
+        let Some(host) = self.state.host() else {
+            return false;
+        };
+        let _guard = self.state.prompt_lock.lock().await;
+        let items = vec![
+            serde_json::json!({"label": yes, "detail": message}),
+            serde_json::json!({"label": no}),
+        ];
+        // Default to the safe choice (no) so an accidental Enter never trusts a key.
+        wapi::show_pick(&host, title, items, message, 1).await == Some(0)
+    }
+
+    fn allows_prompt(&self) -> bool {
+        self.allow
+    }
+
+    fn log(&self, message: &str) {
+        self.state.log("error", message.to_owned());
     }
 }
 
@@ -399,3 +389,20 @@ pub fn status_refresh_pending() {
 pub const TRANSFER_STATUS_ID: &str = "transfer";
 pub const STATUS_ID: &str = "sftp";
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_for_config_clears_pending_confirmations() {
+        let mut ui = RemoteUiState::default();
+        ui.pending_open = Some("/a".into());
+        ui.pending_delete = Some("/b".into());
+        ui.selected = Some("/c".into());
+        ui.reset_for_config();
+        assert!(ui.pending_open.is_none());
+        assert!(ui.pending_delete.is_none());
+        assert!(ui.selected.is_none());
+    }
+}

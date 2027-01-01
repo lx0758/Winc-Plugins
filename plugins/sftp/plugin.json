@@ -5,8 +5,8 @@
   "license": "MIT",
   "id": "liux.sftp",
   "name": "%plugin.name%",
-  "version": "0.1.0",
-  "winc": ">=0.4.1-nightly.4",
+  "version": "0.1.2",
+  "winc": ">=0.4.408",
   "description": "%plugin.description%",
   "categories": [
     "tools"
@@ -82,15 +82,6 @@
         "id": "remote",
         "title": "%page.remote%",
         "icon": "icons/sftp.svg"
-      },
-      {
-        "id": "actions",
-        "title": "%page.actions%",
-        "icon": "icons/sftp.svg"
-      },
-      {
-        "id": "log",
-        "title": "%page.log%"
       }
     ],
     "settings": [
@@ -98,13 +89,6 @@
         "key": "debug",
         "title": "%setting.debug.title%",
         "description": "%setting.debug.description%",
-        "type": "boolean",
-        "default": false
-      },
-      {
-        "key": "printDebugLog",
-        "title": "%setting.printDebugLog.title%",
-        "description": "%setting.printDebugLog.description%",
         "type": "boolean",
         "default": false
       },

@@ -190,30 +190,12 @@ fn handle_notification(state: &Arc<AppState>, host: &Host, method: &str, params:
                     ui::schedule_render_remote(state);
                     state.update_status();
                 }
-                "log" => {
-                    let mut tabs = state.log_tabs.lock().unwrap();
-                    if !tabs.contains(&tab) {
-                        tabs.push(tab);
-                    }
-                    drop(tabs);
-                    ui::render_log(state);
-                }
-                "actions" => {
-                    let mut tabs = state.action_tabs.lock().unwrap();
-                    if !tabs.contains(&tab) {
-                        tabs.push(tab);
-                    }
-                    drop(tabs);
-                    ui::render_actions(state);
-                }
                 _ => {}
             }
         }
         "winc/pageClosed" => {
             let tab = params.get("tab").and_then(Value::as_u64);
             if let Some(tab) = tab {
-                state.log_tabs.lock().unwrap().retain(|t| *t != tab);
-                state.action_tabs.lock().unwrap().retain(|t| *t != tab);
                 let mut ui = state.remote_ui.lock().unwrap();
                 if ui.tab == Some(tab) {
                     ui.tab = None;
@@ -225,15 +207,8 @@ fn handle_notification(state: &Arc<AppState>, host: &Host, method: &str, params:
             let page = params.get("page").and_then(Value::as_str).unwrap_or("");
             let id = params.get("id").and_then(Value::as_str).unwrap_or("");
             let item = params.get("item").and_then(Value::as_str);
-            match page {
-                "remote" => ui::handle_remote_click(state, id, item),
-                "log" => ui::handle_log_click(state, id),
-                "actions" => {
-                    if let Some(action) = ui::handle_actions_click(state, id) {
-                        spawn_action(state.clone(), action, Value::Object(Default::default()));
-                    }
-                }
-                _ => {}
+            if page == "remote" {
+                ui::handle_remote_click(state, id, item);
             }
         }
         "winc/change" => {
@@ -543,25 +518,15 @@ async fn run_action(
                 "Cancelled all transfers",
             )))
         }
-        "toggle-auto-upload" => {
-            let enabled = !state.ws_state().auto_upload_enabled();
-            state.update_ws_state(|ws| ws.auto_upload_enabled = Some(enabled));
-            state.update_status();
-            Ok(Some(if enabled {
-                pick(state, "自动上传：已启用", "Auto upload: enabled")
-            } else {
-                pick(state, "自动上传：已停用", "Auto upload: disabled")
-            }))
-        }
         "config" => {
             let host = state.require_host()?;
             let workspace = state
                 .workspace()
                 .ok_or_else(|| AppError::new("no workspace folder is open"))?;
-            let loaded = state.load_config(true).await.ok().flatten();
+            let loaded = state.load_config(true).await;
             let (path, content) = match loaded {
-                Some(loaded) => (loaded.source.to_owned(), None),
-                None => {
+                Ok(Some(loaded)) => (loaded.source.to_owned(), None),
+                Ok(None) => {
                     let template = json!({
                         "name": "My Server",
                         "host": "localhost",
@@ -577,6 +542,27 @@ async fn run_action(
                         crate::project::WINC_CONFIG_PATH.to_owned(),
                         Some(serde_json::to_string_pretty(&template).unwrap_or_default()),
                     )
+                }
+                Err(err) => {
+                    // Never overwrite an existing (possibly malformed) config with the
+                    // template. Open the file that exists so the user can fix it.
+                    let winc_place = workspace.join_rel(crate::project::WINC_CONFIG_PATH);
+                    let vscode_place = workspace.join_rel(crate::project::VSCODE_CONFIG_PATH);
+                    let existing = if wapi::read_file(&host, &winc_place, false).await.is_ok() {
+                        crate::project::WINC_CONFIG_PATH
+                    } else if wapi::read_file(&host, &vscode_place, false).await.is_ok() {
+                        crate::project::VSCODE_CONFIG_PATH
+                    } else {
+                        return Err(err);
+                    };
+                    state.log(
+                        "warn",
+                        format!(
+                            "existing config has an error; opening without overwriting: {}",
+                            err.0
+                        ),
+                    );
+                    (existing.to_owned(), None)
                 }
             };
             let place = workspace.join_rel(&path);
@@ -622,23 +608,7 @@ async fn run_action(
                 ));
             }
             let host = state.require_host()?;
-            let mut argv: Vec<String> = vec!["ssh".into()];
-            if cfg.port != 22 {
-                argv.push("-p".into());
-                argv.push(cfg.port.to_string());
-            }
-            if !cfg.username.is_empty() {
-                argv.push("-l".into());
-                argv.push(cfg.username.clone());
-            }
-            if let Some(key) = &cfg.private_key_path {
-                argv.push("-i".into());
-                argv.push(crate::project::expand_home(key));
-            }
-            if let Some(extra) = &cfg.ssh_custom_params {
-                argv.extend(extra.split_whitespace().map(str::to_owned));
-            }
-            argv.push(cfg.host.clone());
+            let argv = crate::ssh::build_argv(&cfg)?;
             let workspace = state.workspace();
             wapi::open_terminal(
                 &host,
@@ -906,18 +876,20 @@ async fn run_action(
                 "sync-remote-to-local" => SyncDirection::RemoteToLocal,
                 _ => SyncDirection::Both,
             };
-            let indices = match action_context_path(context) {
-                Some(path) if !is_workspace_root(state, &path) => {
-                    let (index, _cfg) = transfer::config_for_path(state, &path).await?;
-                    vec![index]
-                }
-                _ => all_entry_indices(state),
-            };
-            if indices.is_empty() {
-                return Err(AppError::new("SFTP configuration not found"));
-            }
             transfer::begin_op(state, "sync");
-            let result = transfer::sync_entries(state, indices, direction, true).await;
+            let result = match action_context_path(context) {
+                Some(path) if !is_workspace_root(state, &path) => {
+                    transfer::sync_path(state, &path, direction, true).await
+                }
+                _ => {
+                    let indices = all_entry_indices(state);
+                    if indices.is_empty() {
+                        transfer::end_op(state, 0, 1);
+                        return Err(AppError::new("SFTP configuration not found"));
+                    }
+                    transfer::sync_entries(state, indices, direction, true).await
+                }
+            };
             match &result {
                 Ok(counts) => transfer::end_op(
                     state,

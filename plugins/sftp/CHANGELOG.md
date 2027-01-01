@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.1.1 — 2027-01-01
+
+安全与数据完整性修复（回应 Winc Registry 审核）：
+
+### Security
+
+- SFTP 连接现在用 `~/.ssh/known_hosts` 校验服务器主机密钥（含每一跳代理）；未知密钥会弹窗显示 SHA-256 指纹并询问，只有用户确认后才写入 `known_hosts`；已记录密钥发生变化时拒绝连接。
+- 远程服务器返回的文件名会经过路径安全校验（拒绝 `..`、路径分隔符与空名），下载、同步、远程浏览器与缓存路径不会再逃出工作区。
+- `sshCustomParams` 与 `host` 在打开 SSH 终端前经过白名单/黑名单校验，拒绝 `ProxyCommand`、`LocalCommand`、`RemoteCommand`、`KnownHostsCommand`、`Include`、`PKCS#11Provider`、`-F`/`-E`/`-S`/`-O` 等可执行本地命令或加载配置/库的选项。
+
+### Fixed
+
+- 上传全部、同步与监听始终排除 `.git`、`.winc/sftp.json` 与 `.vscode/sftp.json`，避免把配置中的密码上传到远程。
+- 同步规划时远程目录列举失败不再当作空目录并删除本地文件；连接、权限等错误会中止同步（仅明确的目录不存在视为空）。
+- 编辑配置时不再用模板覆盖 JSON 写错的已有配置，而是打开原文件；远程新建文件/文件夹遇到同名目标会先确认（默认取消，不再静默清空已有文件）。
+- 编辑器打开的文件只有在磁盘内容为合法 UTF-8 文本时才使用未保存缓冲区；GBK、UTF-16 等非 UTF-8 文件直接上传原始字节，不再被转成 UTF-8 破坏编码。
+- FTP/FTPS 控制连接被服务器关闭后，下一条命令会自动重连并重试一次。
+- 多配置时远程浏览器的上传、拖拽上传与新建文件使用当前选中的配置，而不是第一个配置。
+
+### Changed
+
+- 同步前对远程目录项做安全名校验，删除远端目录时也不再把列举失败当作空目录。
+- 文档文案与测试覆盖：known_hosts 校验、路径穿越、SSH 参数注入、受保护路径排除、同步列举失败、覆盖确认、GBK/UTF-16 上传、FTP 重连、多配置远程浏览器与配置损坏保留。
+
 ## 0.1.0 — 2026-12-30
 
 首个可用版本。
@@ -7,7 +31,7 @@
 ### Added
 
 - Winc 代码插件（`liux.sftp`），支持 SFTP、FTP、FTPS（显式 / 仅控制通道 / 隐式）以及兼容的 `local` 协议。
-- 配置：`.winc/sftp.json` 为主、只读兼容 `.vscode/sftp.json`；支持 VS Code 兼容字段、多配置数组与 `context`、`profiles`、忽略规则、`watcher`、`syncOption`、连接/认证相关字段。
+- 配置：`.winc/sftp.json` 为主、只读兼容 `.vscode/sftp.json`；支持 VS Code 兼容字段、多配置数组与 `context`、忽略规则、`watcher`、`syncOption`、连接/认证相关字段。
 - SFTP 后端（russh + russh-sftp）：密码 / 私钥 / 口令 / ssh-agent / keyboard-interactive、`algorithms`、`limitOpenFilesOnRemote`、多级 `hop` 跳板、`~/.ssh/config`、保活与超时。
 - FTP/FTPS 后端（suppaftp + rustls，vendored 补丁支持 `secure: "control"`）：被动/主动模式、`SITE CHMOD`、`MFMT` 降级、符号链接跳过。
 - 传输：上传/下载当前文件、当前文件夹、整个项目、右键文件/文件夹、Force 变体、保存自动上传（优先读取未保存缓冲区）、watcher 自动上传/删除、Git 变更上传、临时文件/原子写入、权限位/时间戳/符号链接、忽略规则、并发、取消与进度。

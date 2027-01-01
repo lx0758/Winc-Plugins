@@ -172,12 +172,72 @@ SFTP 连接 SHALL 从 `sshConfigPath`（默认 `~/.ssh/config`）中匹配 `Host
 - **THEN** 插件在连接前报告配置错误并指出未知算法
 
 ### Requirement: 错误分类与可读提示
-插件 SHALL 区分并报告 DNS 解析失败、连接被拒绝、连接超时、认证失败、TLS 证书错误与配置错误；面向用户的通知 SHALL 使用简短本地化错误类别（如“无法连接服务器”“连接超时”“认证失败”），完整技术错误（含当前主机/路径等细节）写入「SFTP 输出」日志，且日志与通知 MUST NOT 包含密码等敏感值。
+插件 SHALL 区分并报告 DNS 解析失败、连接被拒绝、连接超时、认证失败、TLS 证书错误与配置错误；面向用户的通知 SHALL 使用简短本地化错误类别（如“无法连接服务器”“连接超时”“认证失败”），完整技术错误（含当前主机/路径等细节）写入Winc 插件输出（stderr）日志，且日志与通知 MUST NOT 包含密码等敏感值。
 
 #### Scenario: 主机名无法解析
 - **WHEN** `host` 无法解析
-- **THEN** 通知显示本地化连接失败/无法连接服务器提示，完整解析错误写入「SFTP 输出」
+- **THEN** 通知显示本地化连接失败/无法连接服务器提示，完整解析错误写入Winc 插件输出（stderr）
 
 #### Scenario: 认证被拒
 - **WHEN** 服务器拒绝提供的凭据
 - **THEN** 通知显示本地化“认证失败”且不显示密码内容
+
+### Requirement: SSH 主机密钥校验与信任
+每次 SFTP 连接（含每一跳 `hop`）SHALL 使用 `~/.ssh/known_hosts` 校验服务器主机密钥。未知主机密钥 MUST 显示 SHA-256 指纹并询问用户，仅在用户明确确认后写入 `known_hosts`；已记录密钥不匹配或解析失败 MUST 拒绝连接；后台任务（不允许交互提示）MUST NOT 自动信任未知密钥。
+
+#### Scenario: 已知主机密钥通过
+- **WHEN** 目标主机端口的主机密钥与 `known_hosts` 中记录一致
+- **THEN** 连接正常继续认证
+
+#### Scenario: 未知主机密钥需确认
+- **WHEN** 目标主机端口的密钥不在 `known_hosts` 中且连接由用户动作发起
+- **THEN** 插件显示主机、端口与 SHA-256 指纹并询问是否信任；用户确认后保存到 `known_hosts` 并继续，用户取消则不建立连接
+
+#### Scenario: 主机密钥变化被拒绝
+- **WHEN** 服务器返回的密钥与 `known_hosts` 中记录的同算法密钥不一致
+- **THEN** 插件汇报 SSH 主机密钥校验失败并中止连接，不发送凭据
+
+#### Scenario: 后台任务不自动信任未知密钥
+- **WHEN** 自动上传或监听等后台任务首次连接未知主机且无法交互询问
+- **THEN** 插件拒绝连接并记录错误，不写入 `known_hosts`
+
+### Requirement: SSH 终端命令参数安全
+「打开 SSH 终端」SHALL 仅接受合法主机名/IP 作为 `host`（MUST NOT 以 `-` 开头、MUST NOT 含空白、`@`、`/` 或控制字符）；`sshCustomParams` SHALL 仅包含受支持的 SSH 选项参数，MUST NOT 传递目的地、命令或可执行本地程序/加载外部配置与动态库的选项（包括 `ProxyCommand`、`LocalCommand`、`RemoteCommand`、`KnownHostsCommand`、`PermitLocalCommand`、`ProxyUseFdpass`、`Include`、`PKCS11Provider`、`SecurityKeyProvider`、`-F`、`-E`、`-S`、`-O`）。校验失败时 MUST 拒绝打开终端并提示错误。
+
+#### Scenario: 安全参数正常打开
+- **WHEN** `sshCustomParams` 为 `-o ServerAliveInterval=60 -4` 且 `host` 为 `example.com`
+- **THEN** 插件打开标题为 SSH 的终端并传递校验后的参数
+
+#### Scenario: 拒绝 ProxyCommand 注入
+- **WHEN** 配置的 `sshCustomParams` 包含 `-oProxyCommand=...` 或 `-o "ProxyCommand=..."`
+- **THEN** 插件拒绝打开终端并报告 SSH 配置包含不安全的选项或主机名
+
+#### Scenario: 拒绝危险主机名
+- **WHEN** 配置的 `host` 以 `-` 开头或包含空白、`@`
+- **THEN** 插件拒绝打开终端且不启动 `ssh` 进程
+
+### Requirement: FTP 控制连接断开自动重连
+FTP/FTPS 控制连接在空闲或操作中被服务器关闭时，下一条操作 SHALL 丢弃失效连接、重新连接并重试该操作一次；重试仍失败时 SHALL 返回错误。
+
+#### Scenario: 空闲断开后继续上传
+- **WHEN** FTP 服务器关闭了空闲控制连接，随后用户上传文件
+- **THEN** 插件自动重连并成功完成本次上传
+
+#### Scenario: 重连仍失败
+- **WHEN** 重连后同一操作仍因连接错误失败
+- **THEN** 插件放弃本次操作并向用户报告失败
+
+### Requirement: SSH 终端参数白名单
+`sshCustomParams` 解析 SHALL 采用白名单：`-o` 仅允许明确列出的安全选项键（如超时、保活、压缩、认证方式偏好等），选项键 MUST 先去引号/空白并大小写归一化后精确匹配；`-I` 等加载库/凭据提供商选项与所有未列入白名单的短选项/长选项 MUST 拒绝，禁止非选项 token。含引号、反斜杠或控制字符导致解析歧义的形式 MUST 拒绝。
+
+#### Scenario: 引号包裹的危险选项被拒绝
+- **WHEN** `sshCustomParams` 为 `-o '"ProxyCommand" cmd'` 或包含 `"ProxyCommand=id"`
+- **THEN** 插件拒绝打开 SSH 终端并报告不安全的 SSH 配置
+
+#### Scenario: 加载库选项被拒绝
+- **WHEN** `sshCustomParams` 包含 `-I`、`-o SmartcardDevice=...`、`-o PKCS11Provider=...` 或 `-o SecurityKeyProvider=...`
+- **THEN** 插件拒绝打开 SSH 终端，不启动 `ssh` 进程
+
+#### Scenario: 白名单内安全选项允许
+- **WHEN** `sshCustomParams` 为 `-o ServerAliveInterval=30 -o ConnectTimeout=10 -4`
+- **THEN** 插件校验通过并把这些参数传给 `ssh`

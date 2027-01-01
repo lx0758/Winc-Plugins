@@ -51,17 +51,85 @@ impl std::fmt::Debug for SftpSettings {
     }
 }
 
-struct Client;
+#[derive(Clone)]
+struct Client {
+    host: String,
+    port: u16,
+    prompt: Arc<dyn Prompter>,
+    zh: bool,
+}
+
+impl Client {
+    fn new(link: &SftpLink, prompt: Arc<dyn Prompter>, zh: bool) -> Self {
+        Self {
+            host: link.host.clone(),
+            port: link.port,
+            prompt,
+            zh,
+        }
+    }
+}
 
 impl russh::client::Handler for Client {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &PublicKeyOrCertificate,
+        server_public_key: &PublicKeyOrCertificate,
     ) -> std::result::Result<bool, Self::Error> {
-        // Matches the original extension's default: host keys are not pinned.
-        Ok(true)
+        let key = server_public_key.public_key();
+        match russh::keys::check_known_hosts(&self.host, self.port, &key) {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(err) => {
+                self.prompt.log(&format!(
+                    "SSH host key verification failed for {}:{}: {err}",
+                    self.host, self.port
+                ));
+                return Ok(false);
+            }
+        }
+        // Unknown host key: ask before trusting it.
+        let fingerprint = key.fingerprint(russh::keys::HashAlg::Sha256);
+        let title = if self.zh {
+            format!("未知的 SSH 主机密钥：{}:{}", self.host, self.port)
+        } else {
+            format!("Unknown SSH host key: {}:{}", self.host, self.port)
+        };
+        let message = if self.zh {
+            format!(
+                "主机 {}:{} 的密钥指纹为 {fingerprint}。请核对后再决定是否信任；信任后会写入 ~/.ssh/known_hosts。",
+                self.host, self.port
+            )
+        } else {
+            format!(
+                "The host {}:{} presented key fingerprint {fingerprint}. Verify it before trusting; trusted keys are saved to ~/.ssh/known_hosts.",
+                self.host, self.port
+            )
+        };
+        let yes = if self.zh {
+            "信任并保存"
+        } else {
+            "Trust and save"
+        };
+        let no = if self.zh { "取消" } else { "Cancel" };
+        if !self.prompt.confirm(&title, &message, yes, no).await {
+            self.prompt.log(&format!(
+                "SSH host key for {}:{} was not trusted",
+                self.host, self.port
+            ));
+            return Ok(false);
+        }
+        match russh::keys::known_hosts::learn_known_hosts(&self.host, self.port, &key) {
+            Ok(()) => Ok(true),
+            Err(err) => {
+                self.prompt.log(&format!(
+                    "Failed to save SSH host key for {}:{}: {err}",
+                    self.host, self.port
+                ));
+                Ok(false)
+            }
+        }
     }
 }
 
@@ -157,12 +225,21 @@ impl SftpBackend {
                     AppError::new(format!("cannot open tunnel to {}: {err}", link.host))
                 })?;
                 let stream = channel.into_stream();
-                tokio::time::timeout(wait, russh::client::connect_stream(config, stream, Client))
-                    .await
-                    .map_err(|_| AppError::new(format!("connection to {} timed out", link.host)))?
-                    .map_err(|err| {
-                        AppError::new(format!("SSH handshake with {} failed: {err}", link.host))
-                    })?
+                let handler = Client::new(link, self.settings.prompt.clone(), self.settings.zh);
+                let handshake_wait = if self.settings.prompt.allows_prompt() {
+                    wait.max(Duration::from_secs(310))
+                } else {
+                    wait
+                };
+                tokio::time::timeout(
+                    handshake_wait,
+                    russh::client::connect_stream(config, stream, handler),
+                )
+                .await
+                .map_err(|_| AppError::new(format!("connection to {} timed out", link.host)))?
+                .map_err(|err| {
+                    AppError::new(format!("SSH handshake with {} failed: {err}", link.host))
+                })?
             } else {
                 let addr = (link.host.as_str(), link.port);
                 let stream = tokio::time::timeout(wait, tokio::net::TcpStream::connect(addr))
@@ -175,12 +252,21 @@ impl SftpBackend {
                         ))
                     })?;
                 let _ = stream.set_nodelay(true);
-                tokio::time::timeout(wait, russh::client::connect_stream(config, stream, Client))
-                    .await
-                    .map_err(|_| AppError::new(format!("connection to {} timed out", link.host)))?
-                    .map_err(|err| {
-                        AppError::new(format!("SSH handshake with {} failed: {err}", link.host))
-                    })?
+                let handler = Client::new(link, self.settings.prompt.clone(), self.settings.zh);
+                let handshake_wait = if self.settings.prompt.allows_prompt() {
+                    wait.max(Duration::from_secs(310))
+                } else {
+                    wait
+                };
+                tokio::time::timeout(
+                    handshake_wait,
+                    russh::client::connect_stream(config, stream, handler),
+                )
+                .await
+                .map_err(|_| AppError::new(format!("connection to {} timed out", link.host)))?
+                .map_err(|err| {
+                    AppError::new(format!("SSH handshake with {} failed: {err}", link.host))
+                })?
             };
 
             authenticate(

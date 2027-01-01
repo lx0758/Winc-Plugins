@@ -56,11 +56,11 @@
 - **THEN** 状态写入用户本地数据目录，不修改项目目录中的任何文件
 
 ### Requirement: 插件设置
-插件 SHALL 在清单中声明扁平插件设置，至少包括 `debug`（详细日志）、`printDebugLog`（输出调试信息）与 `downloadWhenOpenInRemoteExplorer`（远程浏览器打开文件默认只读查看，默认值为 `true`），并通过 `winc/initialize` 与 `winc/settingsChanged` 读取其值。
+插件 SHALL 在清单中声明扁平插件设置，至少包括 `debug`（向 Winc 插件输出写入详细日志）与 `downloadWhenOpenInRemoteExplorer`（远程浏览器打开文件默认只读查看，默认值为 `true`），并通过 `winc/initialize` 与 `winc/settingsChanged` 读取其值。
 
 #### Scenario: 打开调试日志
 - **WHEN** 用户将 `debug` 设为 true
-- **THEN** 插件向「SFTP 输出」页输出详细连接与传输日志，且不包含敏感凭据
+- **THEN** 插件向Winc 插件输出（stderr）页输出详细连接与传输日志，且不包含敏感凭据
 
 #### Scenario: 修改远程浏览器默认行为
 - **WHEN** 用户把 `downloadWhenOpenInRemoteExplorer` 设为 true（默认值）
@@ -78,11 +78,11 @@
 - **THEN** 插件通过 `winc/showPage` 打开远程浏览器；若 Winc 不支持该请求则给出本地化错误提示要求升级 Winc
 
 ### Requirement: 通知格式与本地化错误提示
-所有面向用户的通知、错误分类、对话框标题、状态栏工作状态与页面文案 SHALL 来自 `locales/en-US.json` 与 `locales/zh-CN.json` 中按当前界面语言选择的词条；通知 SHALL 使用简短本地化「标题：描述」/「Title: description」文案，插件消息 MUST NOT 自带 `SFTP:` 前缀（Winc 会自动添加插件名前缀）。常见技术错误 SHALL 映射为可理解类别（未找到配置、缺少凭据或取消输入、私钥不可读、超时、无法连接、认证失败、权限不足、协议不支持符号链接等），未知错误统一提示“操作失败，详情见 SFTP 输出”；完整原始技术错误 SHALL 写入「SFTP 输出」日志。
+所有面向用户的通知、错误分类、对话框标题、状态栏工作状态与页面文案 SHALL 来自 `locales/en-US.json` 与 `locales/zh-CN.json` 中按当前界面语言选择的词条；通知 SHALL 使用简短本地化「标题：描述」/「Title: description」文案，插件消息 MUST NOT 自带 `SFTP:` 前缀（Winc 会自动添加插件名前缀）。常见技术错误 SHALL 映射为可理解类别（未找到配置、缺少凭据或取消输入、私钥不可读、超时、无法连接、认证失败、权限不足、协议不支持符号链接等），未知错误统一提示“操作失败，详情见 Winc 插件输出”；完整原始技术错误 SHALL 写入Winc 插件输出（stderr）日志。
 
 #### Scenario: 上传失败
 - **WHEN** 连接超时导致上传失败
-- **THEN** 用户看到类似“上传失败：连接超时”的本地化短通知，完整技术错误写入「SFTP 输出」
+- **THEN** 用户看到类似“上传失败：连接超时”的本地化短通知，完整技术错误写入Winc 插件输出（stderr）
 
 #### Scenario: 未命中任何 context 的路径
 - **WHEN** 用户在本地文件树对不属于任何已配置 context 的文件或文件夹点击上传菜单
@@ -93,19 +93,19 @@
 - **THEN** 通知、对话框标题（如密码/私钥口令/新建文件）、状态栏工作状态、远程浏览器按钮与提示均显示对应语言，且不出现未翻译的硬编码英文或动作 ID
 
 ### Requirement: 调试日志与传输记录
-当插件设置 `debug` 或 `printDebugLog` 为 true 时，插件 SHALL 向「SFTP 输出」页写入调试级日志；开启 `printDebugLog` 时 SHALL 同时把 `[sftp][debug]` 行输出到 stderr（用于 Winc 插件运行记录）。普通日志记录 MUST NOT 无条件写入 stderr。开启调试日志后，上传、下载、Edit in Local 回写、目录列表、远程创建/删除、同步计划与汇总、符号链接处理等传输记录 SHALL 写入调试日志；本地路径 SHALL 使用工作区相对路径（多配置时包含 context 目录前缀，如 `0.debian/config.sh`），远程路径使用绝对路径；凭据 MUST NOT 出现在日志中。
+当插件设置 `debug` 为 true 时，插件 SHALL 向 stderr 写入调试级日志，由 Winc 内置「查看输出」只读标签展示；未开启 `debug` 时 MUST NOT 输出调试级日志。信息/错误等普通日志 SHALL 始终写入 stderr 供 Winc 插件输出展示。开启调试日志后，上传、下载、Edit in Local 回写、目录列表、远程创建/删除、同步计划与汇总、符号链接处理等传输记录 SHALL 写入调试日志；本地路径 SHALL 使用工作区相对路径（多配置时包含 context 目录前缀，如 `0.debian/config.sh`），远程路径使用绝对路径；凭据 MUST NOT 出现在日志中。
 
 #### Scenario: 上传/下载记录
 - **WHEN** 开启调试日志并上传 `0.debian/config.sh` 到 `/home/liux/server/config.sh`，随后下载回来
-- **THEN** 「SFTP 输出」包含 `uploaded 0.debian/config.sh -> /home/liux/server/config.sh (271 bytes)` 与 `downloaded /home/liux/server/config.sh -> 0.debian/config.sh (271 bytes)` 等记录
+- **THEN** Winc 插件输出（stderr）包含 `uploaded 0.debian/config.sh -> /home/liux/server/config.sh (271 bytes)` 与 `downloaded /home/liux/server/config.sh -> 0.debian/config.sh (271 bytes)` 等记录
 
 #### Scenario: 同步记录
 - **WHEN** 开启调试日志并执行同步
 - **THEN** 日志记录同步方向计划（transfer 数、deletion 数）、每个传输结果及最终 uploaded/downloaded/deleted/failed 汇总
 
 #### Scenario: 关闭调试日志
-- **WHEN** `debug` 与 `printDebugLog` 均为 false
-- **THEN** 调试级传输记录不写入日志页且不输出到 stderr，错误仍写入「SFTP 输出」并在需要时显示本地化通知
+- **WHEN** `debug` 为 false
+- **THEN** 调试级传输记录不写入 stderr 或 Winc 插件输出，错误仍写入 Winc 插件输出（stderr）并在需要时显示本地化通知
 
 ### Requirement: 权限声明与降级
 插件 SHALL 仅声明完成功能所必需的最小权限：`file` `scope: "all"`（工作区文件与工作区外的私钥、`~/.ssh/config`、绝对路径 `ignoreFile`）、进程权限覆盖插件自身 `.winc-bin/winc-sftp` 与 `.exe`（满足 Winc 对 `main.command` 所有声明平台的激活权限校验）、进程权限 `git` 且通过 `args` 限定为 `status --porcelain=v1 -uall`、以及进程权限 `ssh`（`winc/openTerminal` 打开 SSH 终端）。插件 MUST NOT 申请 `terminals` 权限，因为其只打开/控制自己创建的终端，不调用 `winc/listTerminals` 或 `winc/pasteTerminalText`。当用户未授予某项权限导致操作不可用时，插件 SHALL 返回可理解的错误说明，不得静默失败或崩溃。
@@ -195,50 +195,79 @@ Linux/Windows 的四个目标 SHALL 使用各自原生 runner 矩阵构建；mac
 - **WHEN** 工作流用带 `[skip ci]` 的提交把更新后的 `plugin.json` 推回 `master`
 - **THEN** 不会再次触发本工作流的 push 运行
 
-### Requirement: Registry PR 自动提交与更新
-工作流 SHALL 使用 Repository secret `GHP_TOKEN`（能推送用户 `winc-registry` fork 并向上游开 PR；MUST NOT 依赖无法跨仓库的 `github.token`）运行 `publish-registry-pr.py`。脚本 SHALL 确保 fork 存在并基于上游 `main`，在分支 `plugin/<plugin id>` 上写入或更新 `plugins/<plugin id>.toml`（取自 `plugin.json` 的 id、version、categories 与本次发布提交 SHA），推送后创建 PR；同分支已有打开的 PR 时更新其标题与正文而不重复创建。PR 正文 MUST 包含 Release 与 GitHub Actions 构建记录链接。
-
-#### Scenario: 发版后自动创建 Registry PR
-- **WHEN** 新版本 Release 与 `main.binaries` 提交成功
-- **THEN** `registry-pr` job 自动同步 `winc-registry` fork，写入 `plugins/liux.sftp.toml`（`path = "plugins/sftp"`、`version`、含 `main.binaries` 的 `commit`），推送 `plugin/liux.sftp` 分支并创建 PR，正文附带 Release 与 Actions 链接
-
-#### Scenario: 已存在打开的 PR 时更新
-- **WHEN** `plugin/liux.sftp` 分支已有打开的 Registry PR
-- **THEN** 脚本更新分支提交与 PR 标题/正文，不创建重复 PR
-
-### Requirement: Registry PR 前置检查
-创建或更新 Registry PR 前，脚本 SHALL 先读取上游 `main` 的 `plugins/<plugin id>.toml` 并检查：若上游已收录相同 `version` 与 `commit`，则直接跳过不创建 PR；若上游已存在相同 `version` 但 `commit` 不同，则 MUST 失败并提示先提升版本（已发布版本不可变）；若存在其他分支打开的 PR 修改同一注册文件，则 MUST 失败并给出 PR 链接以避免重复。若同分支 `plugin/<plugin id>` 已有打开 PR，则更新该 PR 而不是新建。
-
-#### Scenario: 已收录当前版本
-- **WHEN** 上游 `main` 的注册文件中 `version` 与 `commit` 均与本次发布一致
-- **THEN** 脚本输出 already registered 并跳过，不创建重复 PR
-
-#### Scenario: 同版本不同提交
-- **WHEN** 上游已登记相同 `version` 但 `commit` 与本次不同
-- **THEN** 脚本报错并要求先提升 `version`，不创建 PR
-
-#### Scenario: 其他分支已有打开 PR
-- **WHEN** `winc-registry` 存在其他分支打开的 PR 修改同一个 `plugins/<id>.toml`
-- **THEN** 脚本列出冲突 PR 链接并失败退出，不创建重复 PR
-
-### Requirement: Registry PR 的触发与错误提示
-只要 `release` job 产出了当前版本的 tag/commit，`registry-pr` job SHALL 运行：新 Release 成功后自动创建 PR；若当前版本 tag 已存在（push master 或 `workflow_dispatch`，release 跳过发布），也 SHALL 使用该 tag 指向的提交运行，以补齐或更新 Registry PR（注册已与上游一致时脚本直接跳过）。缺少 `GHP_TOKEN` 或 token 无权限时 job SHALL 失败并输出明确错误，提示配置可操作 fork/PR 的 PAT；已完成的 Release 不受影响。
-
-#### Scenario: 非新 Release 时补齐/更新 Registry PR
-- **WHEN** 当前版本 tag 已存在（`plugin.json` 变化的 push master 或手动 `workflow_dispatch`）
-- **THEN** release job 跳过发布并解析 tag 提交，`registry-pr` job 使用该提交与当前版本创建或更新 Registry PR；若注册文件已与上游一致则直接跳过
-
-#### Scenario: 缺少 GHP_TOKEN
-- **WHEN** 仓库未配置 `GHP_TOKEN` 或 token 无权限
-- **THEN** `registry-pr` job 失败并输出明确错误提示；已完成的 Release 不受影响
-
 ### Requirement: Winc Registry 首次收录
-首次收录时插件作者 SHALL 在 `DEEIX-AI/winc-registry` 提交新增 `plugins/liux.sftp.toml` 的 PR（通常由上述 `registry-pr` job 自动创建，也可手动提交），注册文件 MUST 固定 `repository = "lx0758/Winc-Plugins"`、`owner_id`、`repository_id`、`path = "plugins/sftp"`、`version` 与包含完整 `main.binaries` 的完整 `master` commit SHA，并按 `[[authors]]` 署名；PR SHALL 附 GitHub Actions 构建记录链接。社区代码插件的下载 URL MUST 以本仓库 GitHub Release 开头，且 `main.binaries` 覆盖所有平台/架构；按 Registry 规则，社区代码插件仅在高于 0.4.0 的 Winc 市场显示。后续更新通过 PR 修改对应注册文件的 `version` 与 `commit`。
+首次收录时插件作者 SHALL 在用户明确授权后，通过项目技能手动在 `DEEIX-AI/winc-registry` 提交新增 `plugins/liux.sftp.toml` 的 PR；注册文件 MUST 固定 `repository = "lx0758/Winc-Plugins"`、`owner_id`、`repository_id`、`path = "plugins/sftp"`、`version` 与包含完整 `main.binaries` 的完整 `master` commit SHA，并按 `[[authors]]` 署名；PR SHALL 附 GitHub Actions 构建记录链接、Release 链接以及命令/权限/外部工具与校验结果。社区代码插件的下载 URL MUST 以本仓库 GitHub Release 开头，且 `main.binaries` 覆盖所有平台/架构；按 Registry 规则，社区代码插件仅在高于 0.4.0 的 Winc 市场显示。后续更新通过 PR 修改对应注册文件的 `version` 与 `commit`。
 
 #### Scenario: 提交 Winc Registry
 - **WHEN** 在 `DEEIX-AI/winc-registry` 添加注册文件 PR
-- **THEN** 注册文件固定本仓库的 `path = "plugins/sftp"`、`version = "0.1.0"` 与包含完整 `main.binaries` 的 commit，Registry 校验通过
+- **THEN** 注册文件固定本仓库的 `path = "plugins/sftp"`、当前 `version` 与包含完整 `main.binaries` 的 commit，Registry 校验通过
 
 #### Scenario: 同一仓库多插件
 - **WHEN** 仓库后续新增其他插件并分别发布
 - **THEN** 每个插件在 Registry 拥有独立注册文件，各自固定自己的 `path`/`version`/`commit`，不受其他插件发版影响
+
+### Requirement: SSH 主机密钥写入边界
+插件 MUST NOT 自动修改 `~/.ssh/known_hosts`；仅当用户明确确认信任未知 SSH 主机密钥时 SHALL 将对应主机、端口与公钥追加写入 `known_hosts`。用户取消、密钥不匹配或后台非交互任务 MUST NOT 写入该文件；凭据仍 SHALL 仅保存在当前插件进程内存中，不写入配置文件或日志。
+
+#### Scenario: 确认信任后写入
+- **WHEN** 用户对未知 SSH 主机密钥选择“信任并保存”
+- **THEN** 插件将该主机端口与密钥写入 `~/.ssh/known_hosts` 并继续连接
+
+#### Scenario: 取消信任不写入
+- **WHEN** 用户对未知 SSH 主机密钥选择取消或没有交互确认
+- **THEN** 插件不修改 `~/.ssh/known_hosts` 且不建立连接
+
+#### Scenario: 密钥不匹配不写入
+- **WHEN** 服务器主机密钥与已记录密钥不一致
+- **THEN** 插件保持 `known_hosts` 不变并拒绝连接
+
+### Requirement: 发布授权门禁
+未经用户在当次对话中明确授权，Agent MUST NOT 执行任何发布相关操作：不得修改插件/清单版本号或新增发布版本 CHANGELOG、不得推送会触发发版工作流的版本提交、不得创建/移动/删除 Release tag、不得创建或更新 GitHub Release/资产/main.binaries，也不得向 `DEEIX-AI/winc-registry` 创建或更新收录 PR。修复问题、跟进反馈、检查 PR 或建立 Spec 跟踪 MUST NOT 被视为发布授权；不确定时应停止并询问用户。
+
+#### Scenario: 未授权时拒绝发版
+- **WHEN** 用户只要求修复插件问题或检查 PR，Agent 拟升级版本或推送版本变更
+- **THEN** Agent 不修改版本号、不推送、不创建 tag/Release/Registry PR，并先向用户确认是否授权发布以及发布范围
+
+#### Scenario: 授权范围受限
+- **WHEN** 用户只授权创建 GitHub Release 而未授权提交 Winc Registry PR
+- **THEN** Agent 只执行发布步骤，不创建或更新 Registry PR，并等待用户进一步授权
+
+### Requirement: 手动 Registry PR 与发布技能
+`.github/workflows/<plugin>.yml` MUST NOT 包含自动创建或更新 Winc Registry PR 的 job，也 MUST NOT 依赖 `GHP_TOKEN` secret；Release 成功后仅完成构建、`main.binaries` 回写、tag 与 GitHub Release。仓库 SHALL 提供项目技能 `.agents/skills/winc-plugin-release/SKILL.md`，在用户明确授权后指导发布与手动提交/更新 Registry PR；技能脚本 SHALL 保留上游已登记版本/commit 检查、同版本不同 commit 报错、其他分支冲突 PR 报错、同分支已有打开 PR 原地更新、PR 正文模板要素（Summary 表格、上游提交链接、审核要点、校验结果、Release 与 Actions 链接）等要求。
+
+#### Scenario: CI 不再自动提交 Registry PR
+- **WHEN** 发版提交推送到 `master` 且 `release` job 成功创建 Release
+- **THEN** 工作流结束，不 fork/推送 `winc-registry`，不创建或更新 Registry PR，也不要求配置 `GHP_TOKEN`
+
+#### Scenario: 授权后手动提交 Registry PR
+- **WHEN** 用户在发布后明确授权提交 Winc Registry PR
+- **THEN** Agent 按项目技能准备完整 PR 正文并运行技能脚本，使用本机 `gh` 创建/更新 PR，并报告 PR 链接与检查状态
+
+### Requirement: 发布工作流与文档同步
+根目录 `AGENTS.md` SHALL 包含发布授权强制规则；发布工作流注释、仓库 README 与插件 README MUST 说明工作流不会自动创建 Registry PR，并指向项目技能与 `AGENTS.md`；发布脚本的自动调用不得出现在 CI 中。
+
+#### Scenario: 文档与工作流一致
+- **WHEN** 检查 `.github/workflows/sftp.yml`、根/插件 README 与 `AGENTS.md`
+- **THEN** 文档一致说明 Registry PR 需授权后手动提交，工作流中没有 `registry-pr` job 或 `GHP_TOKEN` 引用
+
+### Requirement: 插件页面集合与插件输出
+插件清单 SHALL 仅声明 `remote` 页面（标题「远程浏览器」/ `Remote Explorer`，不含 `SFTP` 前缀）；MUST NOT 声明 SFTP 命令页或自定义调试输出页。插件日志 SHALL 写入 stderr 并交由 Winc 内置只读「查看输出」标签展示（`debug` 开启时包含详细连接与传输日志），MUST NOT 通过自建页面展示日志。
+
+#### Scenario: 命令面板页面入口
+- **WHEN** 用户在命令面板查看 SFTP 相关入口
+- **THEN** 插件只提供打开「远程浏览器」页面入口，日志通过 Winc 内置「查看输出」查看，不再出现 SFTP 命令页或自定义调试输出页
+
+#### Scenario: 日志进入插件输出
+- **WHEN** 插件记录错误或（开启 `debug` 时）传输日志
+- **THEN** 日志行写入 stderr，由 Winc 内置只读插件输出标签展示并带行号，不渲染自建日志页面
+
+### Requirement: 发布产物可用性校验
+向 Winc Registry 提交或更新注册文件前，发布产物 MUST 满足：注册文件固定的 `commit` 与 tag 指向包含完整 `main.binaries` 的提交；`main.binaries` 中所有目标 URL 指向该仓库**非 Draft** GitHub Release 的可下载资产，且资产大小/SHA-256 与清单一致；`plugin.json` 版本与注册版本一致。任一条件不满足时 MUST NOT 更新 Registry PR。
+
+#### Scenario: 缺失或 Draft Release 阻止更新 Registry PR
+- **WHEN** 目标版本的 Release 处于 Draft 状态或资产返回 404
+- **THEN** 插件发布/提交流程停止并报告 Release 不可用，不更新 Winc Registry 注册提交
+
+#### Scenario: 版本与 main.binaries 一致
+- **WHEN** 准备提交 Registry PR
+- **THEN** 校验脚本确认 tag 指向的提交中 `plugin.json` 版本、`main.binaries` 六个平台资产与公开 Release 一致后再继续

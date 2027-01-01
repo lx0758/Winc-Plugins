@@ -29,54 +29,26 @@ pub struct FtpSettings {
     pub timeout_ms: u64,
 }
 
-enum FtpCmd {
-    List {
-        dir: String,
-        reply: oneshot::Sender<Result<Vec<FileEntry>>>,
-    },
-    Lstat {
-        path: String,
-        reply: oneshot::Sender<Result<FileEntry>>,
-    },
-    Read {
-        path: String,
-        reply: oneshot::Sender<Result<Vec<u8>>>,
-    },
-    Write {
-        path: String,
-        data: Vec<u8>,
-        reply: oneshot::Sender<Result<()>>,
-    },
-    Mkdir {
-        path: String,
-        reply: oneshot::Sender<Result<()>>,
-    },
-    RemoveFile {
-        path: String,
-        reply: oneshot::Sender<Result<()>>,
-    },
-    RemoveDir {
-        path: String,
-        reply: oneshot::Sender<Result<()>>,
-    },
-    Rename {
-        from: String,
-        to: String,
-        reply: oneshot::Sender<Result<()>>,
-    },
-    Chmod {
-        path: String,
-        mode: u32,
-        reply: oneshot::Sender<Result<()>>,
-    },
-    SetTimes {
-        path: String,
-        mtime: SystemTime,
-        reply: oneshot::Sender<Result<()>>,
-    },
-    Disconnect {
-        reply: oneshot::Sender<()>,
-    },
+#[derive(Debug, Clone)]
+enum FtpRequest {
+    List { dir: String },
+    Lstat { path: String },
+    Read { path: String },
+    Write { path: String, data: Vec<u8> },
+    Mkdir { path: String },
+    RemoveFile { path: String },
+    RemoveDir { path: String },
+    Rename { from: String, to: String },
+    Chmod { path: String, mode: u32 },
+    SetTimes { path: String, mtime: SystemTime },
+    Disconnect,
+}
+
+enum FtpReply {
+    Unit,
+    List(Vec<FileEntry>),
+    Entry(FileEntry),
+    Data(Vec<u8>),
 }
 
 struct FtpConn {
@@ -84,176 +56,145 @@ struct FtpConn {
     mfmt_supported: bool,
 }
 
+type FtpReplySender = oneshot::Sender<Result<FtpReply>>;
+
 pub struct FtpBackend {
-    tx: mpsc::UnboundedSender<FtpCmd>,
+    tx: mpsc::UnboundedSender<(FtpRequest, FtpReplySender)>,
 }
 
 impl FtpBackend {
     pub fn new(settings: FtpSettings) -> Self {
-        let (tx, mut rx) = mpsc::unbounded_channel::<FtpCmd>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<(FtpRequest, FtpReplySender)>();
         std::thread::Builder::new()
             .name(format!("winc-sftp-ftp-{}", settings.host))
             .spawn(move || {
                 let mut conn: Option<FtpConn> = None;
-                while let Some(cmd) = rx.blocking_recv() {
-                    if matches!(cmd, FtpCmd::Disconnect { .. }) {
+                while let Some((request, reply)) = rx.blocking_recv() {
+                    if matches!(request, FtpRequest::Disconnect) {
                         if let Some(mut current) = conn.take() {
                             let _ = current.stream.quit();
                         }
-                        if let FtpCmd::Disconnect { reply } = cmd {
-                            let _ = reply.send(());
+                        let _ = reply.send(Ok(FtpReply::Unit));
+                        continue;
+                    }
+                    let mut result = run_request(&mut conn, &settings, &request);
+                    if result
+                        .as_ref()
+                        .is_err_and(|err| is_connection_error(&err.0))
+                    {
+                        // The server closed the control connection (idle timeout,
+                        // restart, ...). Reconnect and retry the command once.
+                        if let Some(mut current) = conn.take() {
+                            let _ = current.stream.quit();
                         }
-                        continue;
-                    }
-                    if let Err(err) = ensure_connected(&mut conn, &settings) {
-                        reply_error(cmd, err);
-                        continue;
-                    }
-                    let current = conn.as_mut().expect("connection established");
-                    if let Err(err) = handle_command(current, cmd) {
-                        if is_connection_error(&err.0) {
+                        result = run_request(&mut conn, &settings, &request);
+                        if result
+                            .as_ref()
+                            .is_err_and(|err| is_connection_error(&err.0))
+                        {
                             conn = None;
                         }
                     }
+                    let _ = reply.send(result);
                 }
             })
             .expect("spawn ftp worker thread");
         Self { tx }
     }
 
-    async fn call<T>(&self, make: impl FnOnce(oneshot::Sender<Result<T>>) -> FtpCmd) -> Result<T> {
+    async fn call(&self, request: FtpRequest) -> Result<FtpReply> {
         let (tx, rx) = oneshot::channel();
         self.tx
-            .send(make(tx))
+            .send((request, tx))
             .map_err(|_| AppError::new("FTP worker is not running"))?;
         rx.await
             .map_err(|_| AppError::new("FTP worker dropped the request"))?
     }
-}
 
-fn reply_error(cmd: FtpCmd, err: AppError) {
-    let message = err;
-    match cmd {
-        FtpCmd::List { reply, .. } => {
-            let _ = reply.send(Err(message));
-        }
-        FtpCmd::Lstat { reply, .. } => {
-            let _ = reply.send(Err(message));
-        }
-        FtpCmd::Read { reply, .. } => {
-            let _ = reply.send(Err(message));
-        }
-        FtpCmd::Write { reply, .. } => {
-            let _ = reply.send(Err(message));
-        }
-        FtpCmd::Mkdir { reply, .. } => {
-            let _ = reply.send(Err(message));
-        }
-        FtpCmd::RemoveFile { reply, .. } => {
-            let _ = reply.send(Err(message));
-        }
-        FtpCmd::RemoveDir { reply, .. } => {
-            let _ = reply.send(Err(message));
-        }
-        FtpCmd::Rename { reply, .. } => {
-            let _ = reply.send(Err(message));
-        }
-        FtpCmd::Chmod { reply, .. } => {
-            let _ = reply.send(Err(message));
-        }
-        FtpCmd::SetTimes { reply, .. } => {
-            let _ = reply.send(Err(message));
-        }
-        FtpCmd::Disconnect { reply } => {
-            let _ = reply.send(());
+    async fn call_unit(&self, request: FtpRequest) -> Result<()> {
+        match self.call(request).await? {
+            FtpReply::Unit => Ok(()),
+            _ => Err(AppError::new("unexpected FTP response")),
         }
     }
 }
 
-fn handle_command(conn: &mut FtpConn, cmd: FtpCmd) -> Result<()> {
-    match cmd {
-        FtpCmd::List { dir, reply } => {
-            let _ = reply.send(list_dir(conn, &dir));
-        }
-        FtpCmd::Lstat { path, reply } => {
-            let _ = reply.send(lstat(conn, &path));
-        }
-        FtpCmd::Read { path, reply } => {
-            let result = conn
+fn unexpected_reply() -> AppError {
+    AppError::new("unexpected FTP response")
+}
+
+fn run_request(
+    conn: &mut Option<FtpConn>,
+    settings: &FtpSettings,
+    request: &FtpRequest,
+) -> Result<FtpReply> {
+    ensure_connected(conn, settings)?;
+    let current = conn.as_mut().expect("connection established");
+    execute(current, request)
+}
+
+fn execute(conn: &mut FtpConn, request: &FtpRequest) -> Result<FtpReply> {
+    match request {
+        FtpRequest::List { dir } => Ok(FtpReply::List(list_dir(conn, dir)?)),
+        FtpRequest::Lstat { path } => Ok(FtpReply::Entry(lstat(conn, path)?)),
+        FtpRequest::Read { path } => {
+            let data = conn
                 .stream
-                .retr_as_buffer(&path)
+                .retr_as_buffer(path)
                 .map(|cursor| cursor.into_inner())
-                .map_err(|err| AppError::new(format!("FTP read '{path}': {err}")));
-            let _ = reply.send(result);
+                .map_err(|err| AppError::new(format!("FTP read '{path}': {err}")))?;
+            Ok(FtpReply::Data(data))
         }
-        FtpCmd::Write { path, data, reply } => {
-            let mut cursor = Cursor::new(data);
-            let result = conn
-                .stream
-                .put_file(&path, &mut cursor)
-                .map(|_| ())
-                .map_err(|err| AppError::new(format!("FTP write '{path}': {err}")));
-            let _ = reply.send(result);
+        FtpRequest::Write { path, data } => {
+            let mut cursor = Cursor::new(data.as_slice());
+            conn.stream
+                .put_file(path, &mut cursor)
+                .map(|_| FtpReply::Unit)
+                .map_err(|err| AppError::new(format!("FTP write '{path}': {err}")))
         }
-        FtpCmd::Mkdir { path, reply } => {
-            let result = conn
-                .stream
-                .mkdir(&path)
-                .map_err(|err| AppError::new(format!("FTP mkdir '{path}': {err}")));
-            let _ = reply.send(result);
-        }
-        FtpCmd::RemoveFile { path, reply } => {
-            let result = conn
-                .stream
-                .rm(&path)
-                .map_err(|err| AppError::new(format!("FTP delete '{path}': {err}")));
-            let _ = reply.send(result);
-        }
-        FtpCmd::RemoveDir { path, reply } => {
-            let result = conn
-                .stream
-                .rmdir(&path)
-                .map_err(|err| AppError::new(format!("FTP rmdir '{path}': {err}")));
-            let _ = reply.send(result);
-        }
-        FtpCmd::Rename { from, to, reply } => {
-            let result = conn
-                .stream
-                .rename(&from, &to)
-                .map_err(|err| AppError::new(format!("FTP rename '{from}' -> '{to}': {err}")));
-            let _ = reply.send(result);
-        }
-        FtpCmd::Chmod { path, mode, reply } => {
+        FtpRequest::Mkdir { path } => conn
+            .stream
+            .mkdir(path)
+            .map(|_| FtpReply::Unit)
+            .map_err(|err| AppError::new(format!("FTP mkdir '{path}': {err}"))),
+        FtpRequest::RemoveFile { path } => conn
+            .stream
+            .rm(path)
+            .map(|_| FtpReply::Unit)
+            .map_err(|err| AppError::new(format!("FTP delete '{path}': {err}"))),
+        FtpRequest::RemoveDir { path } => conn
+            .stream
+            .rmdir(path)
+            .map(|_| FtpReply::Unit)
+            .map_err(|err| AppError::new(format!("FTP rmdir '{path}': {err}"))),
+        FtpRequest::Rename { from, to } => conn
+            .stream
+            .rename(from, to)
+            .map(|_| FtpReply::Unit)
+            .map_err(|err| AppError::new(format!("FTP rename '{from}' -> '{to}': {err}"))),
+        FtpRequest::Chmod { path, mode } => {
             let command = format!("CHMOD {:o} {path}", mode & 0o7777);
-            let result = conn
-                .stream
+            conn.stream
                 .site(command)
-                .map(|_| ())
-                .map_err(|err| AppError::new(format!("FTP SITE CHMOD failed: {err}")));
-            let _ = reply.send(result);
+                .map(|_| FtpReply::Unit)
+                .map_err(|err| AppError::new(format!("FTP SITE CHMOD failed: {err}")))
         }
-        FtpCmd::SetTimes { path, mtime, reply } => {
+        FtpRequest::SetTimes { path, mtime } => {
             if !conn.mfmt_supported {
-                let _ = reply.send(Ok(()));
-                return Ok(());
+                return Ok(FtpReply::Unit);
             }
-            let stamp = utc_timestamp(mtime);
+            let stamp = utc_timestamp(*mtime);
             let command = format!("MFMT {stamp} {path}");
-            let result = conn
-                .stream
+            conn.stream
                 .custom_command(command, &[Status::File, Status::CommandOk])
-                .map(|_| ())
+                .map(|_| FtpReply::Unit)
                 .map_err(|err| {
                     conn.mfmt_supported = false;
                     AppError::new(format!("FTP MFMT unsupported or failed: {err}"))
-                });
-            let _ = reply.send(result);
+                })
         }
-        FtpCmd::Disconnect { reply } => {
-            let _ = reply.send(());
-        }
+        FtpRequest::Disconnect => Ok(FtpReply::Unit),
     }
-    Ok(())
 }
 
 fn ensure_connected(conn: &mut Option<FtpConn>, settings: &FtpSettings) -> Result<()> {
@@ -547,14 +488,18 @@ fn lstat(conn: &mut FtpConn, path: &str) -> Result<FileEntry> {
 fn is_connection_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     [
-        "connection error",
-        "connection reset",
+        "connection",
         "broken pipe",
         "not connected",
-        "invalid response: 421",
-        "unexpected eof",
+        "421",
+        "eof",
         "failed to fill whole buffer",
         "channel closed",
+        "timed out",
+        "timeout",
+        "os error 32",
+        "os error 104",
+        "os error 10054",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -591,44 +536,63 @@ impl RemoteBackend for FtpBackend {
 
     async fn list(&self, dir: &str) -> Result<Vec<FileEntry>> {
         let dir = dir.to_owned();
-        self.call(|reply| FtpCmd::List { dir, reply }).await
+        match self.call(FtpRequest::List { dir }).await? {
+            FtpReply::List(entries) => Ok(entries),
+            _ => Err(unexpected_reply()),
+        }
     }
 
     async fn lstat(&self, path: &str) -> Result<FileEntry> {
         let path = path.to_owned();
-        self.call(|reply| FtpCmd::Lstat { path, reply }).await
+        match self.call(FtpRequest::Lstat { path }).await? {
+            FtpReply::Entry(entry) => Ok(entry),
+            _ => Err(unexpected_reply()),
+        }
     }
 
     async fn read(&self, path: &str) -> Result<Vec<u8>> {
         let path = path.to_owned();
-        self.call(|reply| FtpCmd::Read { path, reply }).await
+        match self.call(FtpRequest::Read { path }).await? {
+            FtpReply::Data(data) => Ok(data),
+            _ => Err(unexpected_reply()),
+        }
     }
 
     async fn write(&self, path: &str, data: &[u8]) -> Result<()> {
-        let path = path.to_owned();
-        let data = data.to_vec();
-        self.call(|reply| FtpCmd::Write { path, data, reply }).await
+        self.call_unit(FtpRequest::Write {
+            path: path.to_owned(),
+            data: data.to_vec(),
+        })
+        .await
     }
 
     async fn mkdir(&self, path: &str) -> Result<()> {
-        let path = path.to_owned();
-        self.call(|reply| FtpCmd::Mkdir { path, reply }).await
+        self.call_unit(FtpRequest::Mkdir {
+            path: path.to_owned(),
+        })
+        .await
     }
 
     async fn remove_file(&self, path: &str) -> Result<()> {
-        let path = path.to_owned();
-        self.call(|reply| FtpCmd::RemoveFile { path, reply }).await
+        self.call_unit(FtpRequest::RemoveFile {
+            path: path.to_owned(),
+        })
+        .await
     }
 
     async fn remove_dir(&self, path: &str) -> Result<()> {
-        let path = path.to_owned();
-        self.call(|reply| FtpCmd::RemoveDir { path, reply }).await
+        self.call_unit(FtpRequest::RemoveDir {
+            path: path.to_owned(),
+        })
+        .await
     }
 
     async fn rename(&self, from: &str, to: &str) -> Result<()> {
-        let from = from.to_owned();
-        let to = to.to_owned();
-        self.call(|reply| FtpCmd::Rename { from, to, reply }).await
+        self.call_unit(FtpRequest::Rename {
+            from: from.to_owned(),
+            to: to.to_owned(),
+        })
+        .await
     }
 
     async fn rename_atomic(&self, _from: &str, _to: &str) -> Result<bool> {
@@ -636,14 +600,19 @@ impl RemoteBackend for FtpBackend {
     }
 
     async fn chmod(&self, path: &str, mode: u32) -> Result<()> {
-        let path = path.to_owned();
-        self.call(|reply| FtpCmd::Chmod { path, mode, reply }).await
+        self.call_unit(FtpRequest::Chmod {
+            path: path.to_owned(),
+            mode,
+        })
+        .await
     }
 
     async fn set_times(&self, path: &str, _atime: SystemTime, mtime: SystemTime) -> Result<()> {
-        let path = path.to_owned();
-        self.call(|reply| FtpCmd::SetTimes { path, mtime, reply })
-            .await
+        self.call_unit(FtpRequest::SetTimes {
+            path: path.to_owned(),
+            mtime,
+        })
+        .await
     }
 
     async fn readlink(&self, _path: &str) -> Result<String> {
@@ -659,9 +628,6 @@ impl RemoteBackend for FtpBackend {
     }
 
     async fn disconnect(&self) {
-        let (tx, rx) = oneshot::channel();
-        if self.tx.send(FtpCmd::Disconnect { reply: tx }).is_ok() {
-            let _ = rx.await;
-        }
+        let _ = self.call_unit(FtpRequest::Disconnect).await;
     }
 }

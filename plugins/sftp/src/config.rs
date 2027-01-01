@@ -205,6 +205,7 @@ impl ConfigEntry {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
+        validate_path_field("context", &context)?;
         Ok(Self {
             context,
             root: value.clone(),
@@ -282,6 +283,24 @@ impl ConfigSet {
 
 fn bad(field: &str, message: impl Into<String>) -> AppError {
     AppError::new(format!("{field}: {}", message.into()))
+}
+
+fn contains_control(value: &str) -> bool {
+    value.chars().any(|c| c.is_control())
+}
+
+fn contains_parent_segment(value: &str) -> bool {
+    value.split(['/', '\\']).any(|part| part == "..")
+}
+
+fn validate_path_field(field: &str, value: &str) -> Result<()> {
+    if contains_control(value) {
+        return Err(bad(field, "control characters are not allowed"));
+    }
+    if contains_parent_segment(value) {
+        return Err(bad(field, "'..' path segments are not allowed"));
+    }
+    Ok(())
 }
 
 fn opt_str(obj: &Map<String, Value>, key: &str) -> Result<Option<String>> {
@@ -410,6 +429,13 @@ fn parse_config(value: &Value) -> Result<Config> {
     let host = opt_str(obj, "host")?.unwrap_or_default();
     let username = opt_str(obj, "username")?.unwrap_or_default();
     let remote_path = opt_str(obj, "remotePath")?.unwrap_or_default();
+    if contains_control(&host) {
+        return Err(bad("host", "control characters are not allowed"));
+    }
+    if contains_control(&username) {
+        return Err(bad("username", "control characters are not allowed"));
+    }
+    validate_path_field("remotePath", &remote_path)?;
     if protocol != Protocol::Local {
         if host.trim().is_empty() {
             return Err(bad("host", "required field is missing"));
@@ -672,7 +698,17 @@ fn parse_hop(value: &Value) -> Result<Hop> {
         .as_object()
         .ok_or_else(|| bad("hop", "each hop must be an object"))?;
     let host = req_str(obj, "host")?;
-    let port = opt_u64(obj, "port")?.unwrap_or(22) as u16;
+    if host.trim().is_empty() || contains_control(&host) {
+        return Err(bad(
+            "hop.host",
+            "host is empty or contains control characters",
+        ));
+    }
+    let port = match opt_u64(obj, "port")? {
+        Some(n) if (1..=65535).contains(&n) => n as u16,
+        Some(_) => return Err(bad("hop.port", "must be between 1 and 65535")),
+        None => 22,
+    };
     let username = opt_str(obj, "username")?.unwrap_or_default();
     let passphrase = match obj.get("passphrase") {
         None | Some(Value::Null) => None,
@@ -684,12 +720,21 @@ fn parse_hop(value: &Value) -> Result<Hop> {
     let interactive_auth = match obj.get("interactiveAuth") {
         None | Some(Value::Null) | Some(Value::Bool(false)) => InteractiveAuth::Off,
         Some(Value::Bool(true)) => InteractiveAuth::Prompt,
-        Some(Value::Array(items)) => InteractiveAuth::Answers(
-            items
+        Some(Value::Array(items)) => {
+            let answers = items
                 .iter()
-                .filter_map(|i| i.as_str().map(str::to_owned))
-                .collect(),
-        ),
+                .map(|item| {
+                    item.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| bad("hop.interactiveAuth", "expected strings"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if answers.is_empty() {
+                InteractiveAuth::Prompt
+            } else {
+                InteractiveAuth::Answers(answers)
+            }
+        }
         Some(_) => return Err(bad("hop.interactiveAuth", "expected bool or array")),
     };
     let mut agent = opt_str(obj, "agent")?;
@@ -900,6 +945,44 @@ mod tests {
             Protocol::Local
         );
         assert!(set.resolve_for_path("other/x.rs").is_err());
+    }
+
+    #[test]
+    fn rejects_unsafe_paths_and_hop_fields() {
+        assert!(
+            ConfigSet::parse(r#"{"host":"h","username":"u","remotePath":"/srv/../etc"}"#)
+                .unwrap()
+                .resolve_entry(0)
+                .is_err()
+        );
+        assert!(
+            ConfigSet::parse(r#"{"host":"h","username":"u","remotePath":"/srv\n"}"#)
+                .unwrap()
+                .resolve_entry(0)
+                .is_err()
+        );
+        assert!(
+            ConfigSet::parse(
+                r#"[{"host":"h","username":"u","remotePath":"/","context":"../out"}]"#
+            )
+            .is_err()
+        );
+        assert!(
+            ConfigSet::parse(
+                r#"{"host":"h","username":"u","remotePath":"/","hop":{"host":"j","port":70000}}"#
+            )
+            .unwrap()
+            .resolve_entry(0)
+            .is_err()
+        );
+        assert!(
+            ConfigSet::parse(
+                r#"{"host":"h","username":"u","remotePath":"/","hop":{"host":"j","interactiveAuth":[1]}}"#
+            )
+            .unwrap()
+            .resolve_entry(0)
+            .is_err()
+        );
     }
 
     #[test]

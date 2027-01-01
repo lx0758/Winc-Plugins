@@ -5,6 +5,7 @@ use crate::error::{AppError, Result};
 use crate::path::WsPath;
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
+use std::path::PathBuf;
 use std::time::Duration;
 use winc_plugin::{Cancel, Host};
 
@@ -111,6 +112,28 @@ pub async fn read_file(host: &Host, place: &WsPath, unsaved: bool) -> Result<Vec
     }
 }
 
+/// Read a file for upload. Editor buffers are text decoded by Winc and would
+/// re-encode legacy encodings (GBK, UTF-16) as UTF-8, corrupting the remote
+/// file. Only use the unsaved editor buffer when the on-disk file is valid
+/// UTF-8 text; otherwise upload the original bytes from disk.
+pub async fn read_file_for_upload(host: &Host, place: &WsPath) -> Result<Vec<u8>> {
+    fn is_utf8_text(bytes: &[u8]) -> bool {
+        !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok()
+    }
+    let disk = read_file(host, place, false).await;
+    match disk {
+        Ok(bytes) if is_utf8_text(&bytes) => match read_file(host, place, true).await {
+            Ok(buffer) => Ok(buffer),
+            Err(_) => Ok(bytes),
+        },
+        Ok(bytes) => Ok(bytes),
+        Err(err) => match read_file(host, place, true).await {
+            Ok(buffer) => Ok(buffer),
+            Err(_) => Err(err),
+        },
+    }
+}
+
 async fn read_file_chunked(host: &Host, place: &WsPath) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut offset: u64 = 0;
@@ -145,28 +168,56 @@ async fn read_file_chunked(host: &Host, place: &WsPath) -> Result<Vec<u8>> {
 
 /// Write a workspace file via Winc using base64 payloads (file permission only).
 pub async fn write_file(host: &Host, place: &WsPath, data: &[u8]) -> Result<()> {
+    write_file_scoped(host, place, data, &[]).await
+}
+
+/// Write a workspace file. Files up to 16 MiB use `winc/writeFile`; larger
+/// local-workspace files bypass Winc's 16 MiB protocol limit with an atomic
+/// local write restricted to one of `allowed_roots`.
+pub async fn write_file_scoped(
+    host: &Host,
+    place: &WsPath,
+    data: &[u8],
+    allowed_roots: &[PathBuf],
+) -> Result<()> {
     if data.len() <= WHOLE_LIMIT {
         let params = place_params(place, json!({"base64": BASE64.encode(data)}));
         rpc(host, "winc/writeFile", params, Duration::from_secs(60)).await?;
         return Ok(());
     }
-    let total = data.len();
-    let mut offset = 0usize;
-    while offset < total {
-        let end = (offset + CHUNK).min(total);
-        let chunk = BASE64.encode(&data[offset..end]);
-        let params = place_params(
-            place,
-            json!({
-                "base64": chunk,
-                "offset": offset,
-                "length": total,
-            }),
-        );
-        rpc(host, "winc/writeFile", params, Duration::from_secs(60)).await?;
-        offset = end;
+    if let WsPath::Local(path) = place {
+        if allowed_roots.is_empty() {
+            return Err(AppError::new(
+                "file exceeds 16 MiB and no local write roots were provided",
+            ));
+        }
+        let path = PathBuf::from(path);
+        let data = data.to_vec();
+        let roots = allowed_roots.to_vec();
+        tokio::task::spawn_blocking(move || {
+            crate::fsutil::write_local_file_with_roots(&path, &data, &roots)
+        })
+        .await
+        .map_err(|err| AppError::new(format!("write task failed: {err}")))?
+    } else {
+        let total = data.len();
+        let mut offset = 0usize;
+        while offset < total {
+            let end = (offset + CHUNK).min(total);
+            let chunk = BASE64.encode(&data[offset..end]);
+            let params = place_params(
+                place,
+                json!({
+                    "base64": chunk,
+                    "offset": offset,
+                    "length": total,
+                }),
+            );
+            rpc(host, "winc/writeFile", params, Duration::from_secs(60)).await?;
+            offset = end;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 pub fn notify(host: &Host, message: &str, error: bool) {

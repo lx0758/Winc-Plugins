@@ -115,7 +115,7 @@
 - **THEN** 插件报告该字段不受支持并提示改用直接连接字段
 
 ### Requirement: 配置生成与打开
-插件 SHALL 提供 `SFTP: Config` 动作：当项目没有配置文件时创建带基本模板的 `.winc/sftp.json` 并打开；当配置已存在时直接打开现有配置文件。
+插件 SHALL 提供 `SFTP: Config` 动作：当项目没有配置文件时创建带基本模板的 `.winc/sftp.json` 并打开；当配置已存在（包括 JSON 解析失败或内容损坏）时 MUST NOT 用模板覆盖，SHALL 打开实际存在的配置文件供用户编辑修复。
 
 #### Scenario: 首次执行 SFTP: Config
 - **WHEN** 用户在无配置的项目执行 `SFTP: Config`
@@ -124,6 +124,10 @@
 #### Scenario: 已有配置时执行 SFTP: Config
 - **WHEN** 项目已存在配置文件且用户执行 `SFTP: Config`
 - **THEN** 插件打开实际生效的配置文件
+
+#### Scenario: 已有配置 JSON 损坏时执行 SFTP: Config
+- **WHEN** `.winc/sftp.json` 或 `.vscode/sftp.json` 存在但内容不是合法 JSON
+- **THEN** 插件保持原文件内容不变并打开该文件，不写入模板
 
 ### Requirement: 配置项选择与状态持久化
 插件没有 `SFTP: Set Profile` 或 Profile 选择；远程浏览器顶部在存在多个配置项时 SHALL 显示配置项选择下拉（如 `0.debian`/`1.debian`），默认选中最近一次活动配置项或第一个配置项。通过配置文件夹右键菜单打开远程浏览器时 SHALL 选中该路径所属的配置。活动配置项与自动上传开关等状态 SHALL 仅持久化到用户本地数据目录中按工作区标识隔离的状态文件（`winc-sftp/state.json`），不得改写 `sftp.json` 或在项目内生成状态文件；切换配置项 SHALL 重置浏览器展开/缓存状态并刷新页面，且不破坏其他配置的连接缓存。
@@ -173,3 +177,25 @@
 #### Scenario: interactiveAuth 数组
 - **WHEN** `interactiveAuth` 是非空字符串数组
 - **THEN** 插件按顺序自动回答服务器提示，不再逐一弹窗
+
+### Requirement: 配置路径安全校验
+插件 SHALL 在解析配置时拒绝包含控制字符（CR、LF、NUL、DEL）的 `host`、`remotePath`、`context` 与 `hop` 字段，并拒绝包含 `..` 路径段的 `remotePath` 与 `context`；`context` MUST 保持在本地工作区内。无效配置 MUST 报告明确错误且不建立连接或执行传输。
+
+#### Scenario: 拒绝包含 .. 的 remotePath
+- **WHEN** 配置的 `remotePath` 为 `/srv/../etc`
+- **THEN** 插件报告配置错误且不连接服务器、不执行上传下载或同步
+
+#### Scenario: 拒绝包含控制字符的 context
+- **WHEN** 配置的 `context` 包含换行符或 NUL
+- **THEN** 插件报告配置错误并不加载该配置
+
+### Requirement: 跳板配置校验
+`hop` 配置的 `host` SHALL 非空且不含控制字符，`port` MUST 在 1..=65535 范围内（越界报错而不是截断回绕），`interactiveAuth` 为数组时每个元素 MUST 为字符串；无效跳板配置 MUST 报告明确错误且不建立连接。
+
+#### Scenario: 跳板端口越界
+- **WHEN** `hop.port` 为 70000
+- **THEN** 插件报告配置错误，不尝试连接跳板机
+
+#### Scenario: 跳板交互认证数组含非字符串
+- **WHEN** `hop.interactiveAuth` 包含数字或 null
+- **THEN** 插件报告配置错误而不是静默丢弃该项

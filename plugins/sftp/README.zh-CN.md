@@ -11,12 +11,12 @@
 
 - **协议**：SFTP（SSH）、明文 FTP、FTPS（显式 `secure: true`、仅控制通道 `secure: "control"`、隐式 `secure: "implicit"`，也接受 `protocol: "ftps"` 别名），以及兼容的 `protocol: "local"`。
 - **SFTP 认证**：密码、私钥+口令（字符串或 `true` 弹窗）、ssh-agent、keyboard-interactive（布尔或预设答案数组）、`~/.ssh/config`、`algorithms`、多级 `hop` 跳板（每跳私钥从上一跳文件系统读取）。
-- **传输**：上传/下载当前文件、当前文件夹、整个项目、右键文件/文件夹、Force 变体、上传 Git 变更文件、保存自动上传、文件监听自动上传/删除、临时文件/原子上传、`filePerm`/`dirPerm`、时间戳与权限保留、符号链接复制、并发与取消。
-- **同步**：本地→远程、远程→本地、双向；按 mtime/大小比较并支持 `remoteTimeOffsetInHours`、`delete`（删除前确认）、`skipCreate`、`ignoreExisting`、`update`。
+- **传输**：上传/下载当前文件、当前文件夹、整个项目、右键文件/文件夹、Force 变体、上传 Git 变更文件、保存自动上传、文件监听自动上传/删除、临时文件/原子上传、`filePerm`/`dirPerm`、时间戳与权限保留、符号链接复制、并发与取消；支持超过 16 MiB 的本地文件下载。
+- **同步**：本地→远程、远程→本地、双向（文件夹菜单只同步所选文件夹）；按 mtime/大小比较并支持 `remoteTimeOffsetInHours`、`delete`（删除前确认）、`skipCreate`、`ignoreExisting`、`update`；类型冲突按方向替换目标侧。
 - **远程浏览器**：按需打开的页面，使用 Winc 原生树形列表（对齐、目录缩进、键盘导航），支持目录懒加载、选中项底部操作栏、双击打开、拖拽上传、与本地 Diff、打开远程文件（Edit in Local 或只读 View Content；View Content 下载到系统缓存目录的临时文件并以只读方式在编辑器中打开，不写入工作区）、刷新、新建文件/文件夹与大目录分页。
 - **轻量激活**：清单不声明 `main.documents`。未在项目中使用 SFTP 时不会启动进程；配置存在且使用后通过文件监听订阅驻留，并启用保存自动上传与监听；状态栏显示当前工作状态（空闲/上传中/下载中/同步中/删除中）。没有 `.winc/sftp.json` / `.vscode/sftp.json` 的项目不显示任何 SFTP 菜单入口。
-- **设置项**：`debug`、`printDebugLog`、`downloadWhenOpenInRemoteExplorer`。
-- **日志**：通知、状态栏状态与「SFTP 输出」页面。
+- **设置项**：`debug`、`downloadWhenOpenInRemoteExplorer`。
+- **日志**：通知与状态栏状态；错误/信息/传输日志写入 stderr，由 Winc 内置的「查看输出」只读标签（「SFTP」输出，带行号）展示，开启 `debug` 后写入详细连接与传输日志。
 
 ## 开发安装
 
@@ -55,7 +55,7 @@ winc plugin check .          # 可选，需要 Winc CLI
     "skipCreate": false,
     "ignoreExisting": false,
     "update": true
-  },
+  }
 }
 ```
 
@@ -80,6 +80,20 @@ winc plugin check .          # 可选，需要 Winc CLI
 - **进程权限 `ssh`**：仅用于「在终端中打开 SSH」通过 `winc/openTerminal` 启动 `ssh`（需要 Winc 已开启终端模块）；
 - **不申请 `terminals` 权限**：插件只打开并控制自己创建的 SSH 终端，不通过 `winc/listTerminals` / `winc/pasteTerminalText` 读取或操作其他终端；该权限仅用于查看/粘贴窗口中所有终端，本插件不需要。
 
+## 安全与数据完整性
+
+- **SSH 主机密钥**：每次 SFTP 连接（包括 `hop` 跳板每一跳）都会对照 `~/.ssh/known_hosts` 校验服务器密钥；未知密钥会显示 SHA-256 指纹并询问是否信任，确认后才写入 `known_hosts`，已记录的密钥不匹配时拒绝连接。后台任务不会自动信任未知密钥。
+- **远程路径安全**：服务器返回的文件名与远程路径会拒绝 `..`、路径分隔符与 NUL，避免下载、同步、缓存写入或删除逃出本地工作区。
+- **SSH 终端参数（白名单）**：`host` 必须是合法主机名/IP（不能以 `-` 开头、不能含空白或 `@`）；`sshCustomParams` 只接受白名单 `-o` 选项（`ConnectTimeout`、`ConnectionAttempts`、`ServerAliveInterval`、`ServerAliveCountMax`、`TCPKeepAlive`、`Compression`、`PreferredAuthentications`、`PubkeyAuthentication`、`PasswordAuthentication`、`KbdInteractiveAuthentication`、`IdentitiesOnly`、`LogLevel`）与少量无危险短选项；引号/反斜杠绕过、`-I`、`SmartcardDevice`、`PKCS11Provider`、`SecurityKeyProvider`、`ProxyCommand`、`Include` 等一律拒绝。
+- **配置路径校验**：`host`、`remotePath`、`context`、`hop` 拒绝控制字符，`remotePath`/`context` 拒绝 `..` 路径段；跳板端口须在 1..=65535，交互认证数组只能包含字符串。
+- **始终排除敏感路径**：上传全部、上传文件夹、拖拽文件夹、同步、监听与上传 Git 变更始终跳过 `.git/`、`.winc/sftp.json` 与 `.vscode/sftp.json`（含嵌套目录中的同名配置），避免把可能含密码的配置文件发到服务器。
+- **同步安全**：同步根目录或 Remote→Local 方向的远程列目录失败（包括权限拒绝与 `remotePath` 拼错）一律中止，不会当作空目录并删除本地文件；仅 Local→Remote/双向创建子目录时把明确不存在视为空。类型冲突只替换目标侧（Remote→Local 绝不删除远端文件），且冲突删除先于传输执行；`delete` 关闭时只做必要的目标侧替换。
+- **下载与符号链接**：下载子文件夹严格按 `context` 相对路径读取远程对应目录；远程符号链接目标必须为不逃出同步根的相对路径，先在临时路径创建成功后再替换，失败保留已有本地文件；超过 16 MiB 的文件绕过 `winc/writeFile` 上限原子直写，且校验目标不逃出工作区/缓存根。
+- **临时文件与 Git 变更**：临时上传使用同目录唯一临时名；`上传变更文件` 使用 `git status -z` 正确解析空格/引号/非 ASCII 路径；Git 中删除或重命名的旧文件会在确认后删除对应远程文件（默认取消，取消时保留远端文件，见下方说明）。
+- **覆盖保护**：「编辑配置」遇到 JSON 写错的已有配置时只打开原文件供修复，不会用模板覆盖；远程新建文件/文件夹遇到同名目标会先询问，默认取消，不会静默清空已有文件。
+- **编码保留**：只有磁盘内容为合法 UTF-8 文本时才使用编辑器未保存缓冲区；GBK、UTF-16 等非 UTF-8 文件始终上传磁盘原始字节，避免被转成 UTF-8。
+- **连接健壮性**：FTP/FTPS 控制连接被服务器关闭后，下一条命令自动重连并重试一次；多配置时远程浏览器操作使用当前选中的配置。
+
 ## 激活与界面可见性
 
 - 远程浏览器是**普通标签页**，不再提供侧栏图标按钮；在具体配置对应的文件夹（`context` 目录或其子目录）右键选择 **`SFTP：远程浏览器`**，插件通过 `winc/showPage` 打开并定位到该配置；
@@ -94,9 +108,7 @@ winc plugin check .          # 可选，需要 Winc CLI
   - **文件**：上传、下载、强制上传、强制下载、与远程对比（按文件所属配置解析）；
   - **文件夹**（按顺序）：`SFTP：上传`、`SFTP：上传变更`、`SFTP：下载`、`SFTP：本地同步到远程`、`SFTP：远程同步到本地`、`SFTP：本地远程双向同步`、`SFTP：测试连接`、`SFTP：远程浏览器`、`SFTP：打开 SSH 终端`（按右键路径所属配置解析；非 SFTP 配置打开 SSH 终端会弹出明确错误）；
   - **项目**（全局/遍历所有配置，按顺序）：`SFTP：上传全部`、`SFTP：上传全部变更`（遍历所有配置，每个配置只检查其本地 `context` 目录下的 Git 变更）、`SFTP：下载全部`、`SFTP：本地同步到远程`、`SFTP：远程同步到本地`、`SFTP：本地远程双向同步`、`SFTP：终止所有传输`、`SFTP：编辑配置`。
-- **SFTP 命令页**（`page:liux.sftp.actions`）：上下文无关的全局操作按钮列表（配置、上传/下载、同步、上传变更文件、取消传输、自动上传开关、刷新远程浏览器），也会出现在命令面板。
-- **远程浏览器**（`page:liux.sftp.remote`）：从配置文件夹右键 `SFTP：远程浏览器` 打开；顶部多配置时提供配置项下拉、路径、刷新/上传/新建文件/新建文件夹；原生树形列表支持展开/折叠、选中与键盘导航；选中项在底部操作栏提供下载/打开/对比/删除（文件夹另可上传到此）；内联确认栏；拖拽本地文件到页面（上传到当前选中的文件夹或远程根目录）；大目录分页。
-- **SFTP 输出页**（`page:liux.sftp.log`）：连接与传输日志（开启调试后含详细日志）。
+- **远程浏览器**（`page:liux.sftp.remote`，标签标题为「远程浏览器」，不带 `SFTP` 前缀）：从配置文件夹右键 `SFTP：远程浏览器` 打开；顶部多配置时提供配置项下拉、路径、刷新/上传/新建文件/新建文件夹；原生树形列表支持展开/折叠、选中与键盘导航；选中项在底部操作栏提供下载/打开/对比/删除（文件夹另可上传到此）；内联确认栏；拖拽本地文件到页面（上传到当前选中的文件夹或远程根目录）；大目录分页。
 - **状态栏**：常驻工作状态指示器（空闲 / 上传中 / 下载中 / 同步中 / 删除中）；支持 `winc/showPage` 的版本点击可打开远程浏览器。已配置项目中进程通过文件监听订阅驻留。
 
 ### 与原 VS Code 插件的差异
@@ -107,6 +119,8 @@ winc plugin check .          # 可选，需要 Winc CLI
 - 仅支持 Winc 本地工作区；Winc SSH 远程工作区运行时不启用本插件（不加载配置、状态栏隐藏、不注册监听、动作拒绝，页面显示仅支持本地工作区的提示）；菜单级限制待 Winc issue #3514。
 - FTP 不支持符号链接，`SITE CHMOD`/`MFMT` 为尽力而为，服务器拒绝时记录日志并降级。
 - 含换行或 `..` 路径段的文件名会被拒绝或清理。
+- `上传变更文件`（项目/文件夹菜单）除上传新增与修改外，还会在弹出确认并同意后删除 Git 删除项及重命名旧路径对应的远程文件；取消确认时不会删除任何远程文件。
+- 远程浏览器下载文件夹时，符号链接目标若超出同步目录会被拒绝并保留已有本地文件。
 
 
 ### Makefile
@@ -148,13 +162,35 @@ PYTHONPATH=/tmp/sftp-test-deps python3 tests/integration_test.py
 插件位于 `plugins/sftp/`，符合 Winc 插件仓库/市场目录规范。GitHub Actions 工作流（`.github/workflows/sftp.yml`）：
 
 - **PR**：当 PR 修改 `plugins/sftp/**` 或相关 CI 脚本/工作流时，在 Ubuntu x64 上运行词条检查 `scripts/check-locales.py`、`cargo test --locked`、`cargo build --release --locked` 与 `winc plugin check`；构建矩阵在 Linux/Windows 原生 runner 上编译 4 个目标，macOS x64/arm64 合并到一个 `macos-latest` Apple Silicon runner 顺序交叉编译（避免等待两个稀缺 ARM64 runner），并为每个平台打包 `sftp-<platform>.zip`（ZIP 根目录直接是 `winc-sftp` / `winc-sftp.exe`，符合 Winc 解压到 `.winc-bin` 的格式）。
-- **自动发版（无需手动打 tag）**：只需修改 `plugins/sftp/plugin.json` 的 `version`、更新 `CHANGELOG.md` 并推送 `master`。`master` 上的 push 只监听 `plugins/sftp/plugin.json`（普通源码/文档 push 不触发全量构建），因此版本变更会触发工作流并构建六个平台 ZIP；当 `sftp-v<version>` 尚不存在时，`release` job 运行 `plugins/sftp/scripts/update-binaries.py` 把各平台下载地址、SHA-256 与大小写入 `main.binaries`（URL 指向 `https://github.com/lx0758/Winc-Plugins/releases/download/sftp-v<version>/sftp-<platform>.zip`），以带 `[skip ci]` 的提交把 `plugin.json` 推回 `master`，然后在这笔自动提交上创建 tag `sftp-v<version>` 并创建 GitHub Release、上传六个 ZIP。因此 tag 始终指向包含 `main.binaries` 的提交；如果 tag 已存在则跳过 release 并提示先升版本。Winc 从 Git 安装/更新插件时会按本机平台下载对应 ZIP 并校验 SHA-256 后解压到 `.winc-bin/`。
-- 自动提交 `plugin.json` 与自动打 tag 需要仓库开启 **Settings → Actions → General → Workflow permissions → Read and write permissions**；构建/发布使用内置 `github.token`。发布成功后 `registry-pr` job 使用 Repository secret `GHP_TOKEN` 自动向 `DEEIX-AI/winc-registry` 创建/更新注册 PR（需要能操作自己 fork 的 PAT）；tag 已存在（release 跳过）时可通过 `workflow_dispatch`（或包含 `plugin.json` 变化的 push）运行它补齐/更新 PR，已与上游一致则跳过。也可在本地下载 ZIP 后手动运行：
+- **自动发版（无需手动打 tag，须经用户明确授权）**：在用户明确授权后，修改 `plugins/sftp/plugin.json` 的 `version`、更新 `CHANGELOG.md` 并推送 `master`。`master` 上的 push 只监听 `plugins/sftp/plugin.json`（普通源码/文档 push 不触发全量构建），因此版本变更会触发工作流并构建六个平台 ZIP；当 `sftp-v<version>` 尚不存在时，`release` job 运行 `plugins/sftp/scripts/update-binaries.py` 把各平台下载地址、SHA-256 与大小写入 `main.binaries`（URL 指向 `https://github.com/lx0758/Winc-Plugins/releases/download/sftp-v<version>/sftp-<platform>.zip`），以带 `[skip ci]` 的提交把 `plugin.json` 推回 `master`，然后在这笔自动提交上创建 tag `sftp-v<version>` 并创建 GitHub Release、上传六个 ZIP。因此 tag 始终指向包含 `main.binaries` 的提交；如果 tag 已存在则跳过 release 并提示先升版本。Winc 从 Git 安装/更新插件时会按本机平台下载对应 ZIP 并校验 SHA-256 后解压到 `.winc-bin/`。
+- 自动提交 `plugin.json` 与自动打 tag 需要仓库开启 **Settings → Actions → General → Workflow permissions → Read and write permissions**；构建/发布使用内置 `github.token`。工作流只构建并创建 GitHub Release，**不会自动创建 Winc Registry PR**；经用户明确授权后，按项目技能 `.agents/skills/winc-plugin-release/SKILL.md` 手动运行随技能分发的脚本提交/更新 Registry PR（使用本机已登录的 `gh`，不再需要 `GHP_TOKEN` secret）。也可在本地下载 ZIP 后手动运行：
   `python3 plugins/sftp/scripts/update-binaries.py --tag sftp-v0.1.0 --dir <zip 所在目录> --repo lx0758/Winc-Plugins`。
+
+### Winc Registry 登记
+
+SFTP 插件在 Winc Registry 的注册文件为 `plugins/liux.sftp.toml`，由用户在授权后通过项目技能 `.agents/skills/winc-plugin-release/SKILL.md` 手动创建或更新（CI 不会自动提交 Registry PR）：
+
+```toml
+repository = "lx0758/Winc-Plugins"
+owner_id = 9001145
+repository_id = 1517953349
+categories = ["tools"]
+path = "plugins/sftp"
+version = "<version>"
+commit = "<包含 main.binaries 的完整 commit SHA>"
+
+[[authors]]
+name = "liux"
+github = "lx0758"
+```
+
+- `path` 固定为 `plugins/sftp`；`version` 与 `plugin.json` 一致；
+- `commit` 使用 `sftp-v<version>` tag 指向的包含完整 `main.binaries` 的提交 SHA；
+- Registry 对每个插件目录单独检查内容变化：仅 `plugins/sftp/` 改动才需升 SFTP 版本，其他插件不受影响。
 
 ## 数据访问
 
-本插件只读写当前工作区与所配置的远程服务器（SFTP/FTP/FTPS）中的文件。它会读取 SFTP 配置（`.winc/sftp.json` / `.vscode/sftp.json`）、可选的私钥 / SSH 配置文件以及你输入的凭据；凭据仅保存在当前插件进程内存中，不写入磁盘或日志。仅在你明确执行「上传 Git 变更」或「在终端中打开 SSH」时启动 `git` / `ssh`。不收集遥测，也不向其他外部服务发送数据。
+本插件只读写当前工作区与所配置的远程服务器（SFTP/FTP/FTPS）中的文件。它会读取 SFTP 配置（`.winc/sftp.json` / `.vscode/sftp.json`）、可选的私钥 / SSH 配置文件以及你输入的凭据；凭据仅保存在当前插件进程内存中，不写入磁盘或日志。仅在你确认信任未知 SSH 主机密钥时写入 `~/.ssh/known_hosts`。仅在你明确执行「上传 Git 变更」或「在终端中打开 SSH」时启动 `git` / `ssh`。不收集遥测，也不向其他外部服务发送数据。
 
 ## 许可证与第三方声明
 

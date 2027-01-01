@@ -32,6 +32,19 @@ pub struct FileEntry {
 #[async_trait]
 pub trait Prompter: Send + Sync {
     async fn ask(&self, title: &str, placeholder: &str, password: bool) -> Option<String>;
+
+    /// Ask the user to confirm an action (e.g. trusting an unknown SSH host key).
+    async fn confirm(&self, _title: &str, _message: &str, _yes: &str, _no: &str) -> bool {
+        false
+    }
+
+    /// Whether interactive prompts are currently permitted.
+    fn allows_prompt(&self) -> bool {
+        false
+    }
+
+    /// Record a security-relevant message in the plugin log.
+    fn log(&self, _message: &str) {}
 }
 
 #[async_trait]

@@ -140,16 +140,8 @@ impl RemoteBackend for LocalBackend {
     async fn rename_atomic(&self, from: &str, to: &str) -> Result<bool> {
         let from = self.path_of(from);
         let to = self.path_of(to);
-        match std::fs::rename(&from, &to) {
-            Ok(()) => Ok(true),
-            Err(_) => {
-                if to.exists() {
-                    let _ = std::fs::remove_file(&to);
-                }
-                std::fs::rename(&from, &to)?;
-                Ok(true)
-            }
-        }
+        crate::fsutil::atomic_replace_prepared(&to, &from)?;
+        Ok(true)
     }
 
     async fn chmod(&self, path: &str, mode: u32) -> Result<()> {
@@ -200,4 +192,28 @@ impl RemoteBackend for LocalBackend {
 
 fn ok_string(path: PathBuf) -> Result<String> {
     Ok(path.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rename_atomic_replaces_existing_file() {
+        let dir = std::env::temp_dir().join(format!("winc-local-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let from = dir.join("from.tmp");
+        let to = dir.join("to.txt");
+        std::fs::write(&from, b"new").unwrap();
+        std::fs::write(&to, b"old").unwrap();
+        let backend = LocalBackend::new();
+        backend
+            .rename_atomic(from.to_str().unwrap(), to.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        assert!(!from.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

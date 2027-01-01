@@ -89,11 +89,15 @@ class LocalSftpHandle(SFTPHandle):
 
 
 class LocalSftpInterface(SFTPServerInterface):
-    def __init__(self, server, root):
+    def __init__(self, server, root, inject_entries=None, unsafe_paths=False):
         super().__init__(server)
         self.root = root
+        self.inject_entries = list(inject_entries or [])
+        self.unsafe_paths = unsafe_paths
 
     def _path(self, path):
+        if self.unsafe_paths:
+            return os.path.normpath(os.path.join(self.root, path.replace("\\", "/").lstrip("/")))
         return safe_join(self.root, path)
 
     def canonicalize(self, path):
@@ -114,6 +118,13 @@ class LocalSftpInterface(SFTPServerInterface):
                 attr = SFTPAttributes.from_stat(os.lstat(full))
                 attr.filename = name
                 entries.append(attr)
+            if path in ("/", "") or os.path.normpath(path) == "/":
+                for name in self.inject_entries:
+                    attr = SFTPAttributes()
+                    attr.filename = name
+                    attr.st_size = 4
+                    attr.st_mode = stat.S_IFREG | 0o644
+                    entries.append(attr)
             return entries
         except FileNotFoundError:
             return paramiko.SFTP_NO_SUCH_FILE
@@ -235,8 +246,11 @@ class LocalSftpInterface(SFTPServerInterface):
 
 
 class SftpServer:
-    def __init__(self, root, username="tester", password="secret", pubkey_b64=None):
+    def __init__(self, root, username="tester", password="secret", pubkey_b64=None,
+                 inject_entries=None, unsafe_paths=False):
         self.root = root
+        self.inject_entries = list(inject_entries or [])
+        self.unsafe_paths = unsafe_paths
         self.username = username
         self.password = password
         self.pubkey_b64 = pubkey_b64
@@ -284,7 +298,11 @@ class SftpServer:
         try:
             transport = paramiko.Transport(conn)
             transport.add_server_key(self.host_key)
-            transport.set_subsystem_handler("sftp", SFTPServer, LocalSftpInterface, root=self.root)
+            transport.set_subsystem_handler(
+                "sftp", SFTPServer, LocalSftpInterface,
+                root=self.root, inject_entries=self.inject_entries,
+                unsafe_paths=self.unsafe_paths,
+            )
             transport.start_server(server=ServerInterface())
             self.transports.append(transport)
         except Exception:
@@ -322,7 +340,21 @@ class FtpTestServer:
         self.tls = tls
         auth = DummyAuthorizer()
         auth.add_user("tester", "secret", root, perm="elradfmwMT")
-        handler_cls = TLS_FTPHandler if tls else FTPHandler
+        base_cls = TLS_FTPHandler if tls else FTPHandler
+        instances = []
+        self.handlers = instances
+
+        class TrackingHandler(base_cls):
+            def on_connect(self):
+                super().on_connect()
+                instances.append(self)
+
+            def on_disconnect(self):
+                if self in instances:
+                    instances.remove(self)
+                super().on_disconnect()
+
+        handler_cls = TrackingHandler
         if tls:
             cert = os.path.join(os.path.dirname(root), "ftps_cert.pem")
             key = os.path.join(os.path.dirname(root), "ftps_key.pem")
@@ -362,6 +394,10 @@ class FtpTestServer:
 class MockHost:
     def __init__(self, workspace, settings=None, locale="en-US"):
         self.workspace = str(workspace)
+        # Isolate HOME so host-key trust writes land in the test directory and
+        # the real user known_hosts/state files are never touched.
+        self.home = os.path.join(os.path.dirname(os.path.abspath(str(workspace))), "home")
+        os.makedirs(self.home, exist_ok=True)
         self.settings = settings or {}
         self.locale = locale
         self.proc = None
@@ -382,15 +418,20 @@ class MockHost:
         self.show_pages = []
         self.watch_patterns = None
         self.watch_requests = []
+        self.stderr_lines = []
         self._closed = False
 
     def start(self):
+        env = dict(os.environ)
+        env["HOME"] = self.home
+        env["USERPROFILE"] = self.home
         self.proc = subprocess.Popen(
             [str(PLUGIN_BIN)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=str(PLUGIN_BIN.parent.parent),
+            env=env,
         )
         threading.Thread(target=self._reader, daemon=True).start()
         threading.Thread(target=self._stderr_reader, daemon=True).start()
@@ -414,8 +455,17 @@ class MockHost:
         for line in self.proc.stderr:
             text = line.decode(errors="replace").rstrip()
             if text:
+                self.stderr_lines.append(text)
                 if os.environ.get("SFTP_TEST_VERBOSE"):
                     print("[plugin stderr]", text)
+
+    def wait_stderr(self, substring, timeout=10.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if any(substring in line for line in list(self.stderr_lines)):
+                return
+            time.sleep(0.05)
+        raise AssertionError(f"stderr missing {substring!r}: {self.stderr_lines[-10:]}")
 
     def _reader(self):
         stream = self.proc.stdout
@@ -544,6 +594,9 @@ class MockHost:
                         "length": total,
                         "changed": False,
                     })
+                    return
+                if total > 16 * 1024 * 1024:
+                    fail(-32001, "file too large")
                     return
                 if params.get("offset") is not None:
                     offset = int(params.get("offset", 0))
@@ -803,6 +856,30 @@ def test_sftp_flow():
         assert content == "unsaved-latest", content
         print("  upload-active-file (unsaved buffer) OK")
 
+        # Non-UTF-8 files keep their original bytes even when the editor exposes text.
+        for name, raw, text in [
+            ("gbk.txt", "中文".encode("gbk"), "中文"),
+            ("utf16.txt", b"\xff\xfe" + "hello".encode("utf-16-le"), "hello"),
+        ]:
+            local_bad = os.path.join(workspace, name)
+            with open(local_bad, "wb") as f:
+                f.write(raw)
+            host.notify("winc/activeEditorChanged", {"path": local_bad, "remote": None})
+            time.sleep(0.2)
+            host.unsaved[local_bad] = text
+            start = len(host.events)
+            host.action("upload-active-file")
+            host.wait_notice(error=False, timeout=20, start=start)
+            remote_bad = os.path.join(remote, name)
+            with open(remote_bad, "rb") as f:
+                assert f.read() == raw, f"{name} was re-encoded as UTF-8"
+            host.unsaved.pop(local_bad, None)
+            os.remove(local_bad)
+            os.remove(remote_bad)
+        host.notify("winc/activeEditorChanged", {"path": local_file, "remote": None})
+        time.sleep(0.2)
+        print("  non-UTF-8 upload preserves bytes OK")
+
         # save auto upload (excluding unsaved overlay)
         host.unsaved.pop(local_file, None)
         with open(local_file, "w") as f:
@@ -954,24 +1031,35 @@ def test_sftp_flow():
         assert "正在删除" not in json.dumps(finished_nodes, ensure_ascii=False)
         print("  remote delete (inline confirm + list refresh) OK")
 
-        # sync local -> remote with delete confirmation (showPick default 0)
+        # sync local -> remote: cancelled deletion keeps remote files, confirmed deletion removes them
         with open(os.path.join(remote, "extra-remote.txt"), "w") as f:
             f.write("extra")
+        with open(os.path.join(remote, "extra-keep.txt"), "w") as f:
+            f.write("keep")
         sync_local = os.path.join(workspace, "synced.txt")
         with open(sync_local, "w") as f:
             f.write("sync-me")
+        host.pick_answers.append(1)  # cancel sync deletions
+        start = len(host.events)
+        host.action("sync-local-to-remote")
+        ev, _ = host.wait_notice(error=False, timeout=30, start=start)
+        assert "sync" in ev["params"]["message"].lower(), ev
+        assert os.path.exists(os.path.join(remote, "extra-keep.txt")), "cancelled sync deleted remote file"
         start = len(host.events)
         host.action("sync-local-to-remote")
         ev, _ = host.wait_notice(error=False, timeout=30, start=start)
         assert "sync" in ev["params"]["message"].lower(), ev
         assert open(os.path.join(remote, "synced.txt")).read() == "sync-me"
         assert not os.path.exists(os.path.join(remote, "extra-remote.txt"))
-        print("  sync local->remote + delete confirm OK")
+        assert not os.path.exists(os.path.join(remote, "extra-keep.txt"))
+        print("  sync local->remote + delete confirm/cancel OK")
 
         # upload Git changed files
         env = dict(os.environ)
         env.update({"GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@example.com",
                     "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@example.com"})
+        with open(os.path.join(workspace, "git-del.txt"), "w") as f:
+            f.write("to-delete")
         subprocess.run(["git", "init", "-q"], cwd=workspace, check=True, env=env)
         subprocess.run(["git", "add", "-A"], cwd=workspace, check=True, env=env)
         subprocess.run(["git", "commit", "-qm", "base"], cwd=workspace, check=True, env=env)
@@ -984,13 +1072,44 @@ def test_sftp_flow():
             f.write("v2")
         with open(os.path.join(workspace, "git-new.txt"), "w") as f:
             f.write("new-file")
+        with open(os.path.join(workspace, "git space.txt"), "w") as f:
+            f.write("space-name")
+        remote_del = os.path.join(remote, "git-del.txt")
+        with open(remote_del, "w") as f:
+            f.write("remote-del")
+        os.remove(os.path.join(workspace, "git-del.txt"))
+        host.pick_answers.append(1)  # cancel remote deletion for Git delete
         start = len(host.events)
         host.action("upload-changed-files")
         ev, _ = host.wait_notice(error=False, timeout=20, start=start)
-        assert "2" in ev["params"]["message"] or "done" in ev["params"]["message"], ev
         assert open(os.path.join(remote, "git-mod.txt")).read() == "v2"
         assert open(os.path.join(remote, "git-new.txt")).read() == "new-file"
-        print("  upload git changed files OK")
+        assert open(os.path.join(remote, "git space.txt")).read() == "space-name"
+        assert os.path.exists(remote_del), "remote deletion happened without confirmation"
+        host.pick_answers.append(0)  # confirm remote deletion
+        start = len(host.events)
+        host.action("upload-changed-files")
+        host.wait_notice(error=False, timeout=20, start=start)
+        assert not os.path.exists(remote_del), "confirmed Git deletion did not delete remote file"
+        assert not os.path.exists(os.path.join(remote, ".winc", "sftp.json")), "sftp config was uploaded"
+        assert not os.path.exists(os.path.join(remote, ".vscode", "sftp.json")), "vscode sftp config was uploaded"
+        assert not os.path.exists(os.path.join(remote, ".git")), ".git was uploaded"
+        print("  upload git changed files (spaces + deletion confirm/cancel) OK")
+
+        # Upload All must always exclude .git and SFTP config files.
+        os.makedirs(os.path.join(workspace, ".vscode"), exist_ok=True)
+        with open(os.path.join(workspace, ".vscode", "sftp.json"), "w") as f:
+            json.dump(config, f)
+        with open(os.path.join(workspace, "project-marker.txt"), "w") as f:
+            f.write("project-upload")
+        start = len(host.events)
+        host.action("upload-project")
+        host.wait_notice(error=False, timeout=30, start=start)
+        assert open(os.path.join(remote, "project-marker.txt")).read() == "project-upload"
+        assert not os.path.exists(os.path.join(remote, ".git")), ".git uploaded by upload-project"
+        assert not os.path.exists(os.path.join(remote, ".winc", "sftp.json")), ".winc/sftp.json uploaded"
+        assert not os.path.exists(os.path.join(remote, ".vscode", "sftp.json")), ".vscode/sftp.json uploaded"
+        print("  upload project excludes protected paths OK")
 
         # manual upload picked file to remote folder via drop
         dropped = os.path.join(root, "dropped.txt")
@@ -1004,24 +1123,16 @@ def test_sftp_flow():
         assert open(os.path.join(remote, "dropped.txt")).read() == "dropped-data"
         print("  drag/drop upload OK")
 
-        # actions page render + click triggers action
+        # The removed actions page must not be opened/rendered anymore.
         host.notify("winc/pageOpened", {"page": "actions", "tab": 8})
-        start = len(host.events)
-        host.wait_for(lambda e: e["method"] == "winc/render" and e["params"].get("page") == "actions", timeout=10, start=start)
         time.sleep(0.2)
-        ids = collect_ids(host.renders["actions"]["nodes"])
-        assert "act-config" in ids and "act-toggle-auto-upload" in ids, ids
-        assert "act-set-profile" not in ids and "act-test-connection" not in ids
-        start = len(host.events)
-        host.notify("winc/click", {"page": "actions", "tab": 8, "id": "act-toggle-auto-upload"})
-        ev, _ = host.wait_notice(error=False, timeout=20, start=start)
-        assert "auto upload" in ev["params"]["message"].lower()
-        print("  actions page OK")
+        assert "actions" not in host.renders, "removed actions page was rendered"
+        print("  actions page removed OK")
 
         # SFTP Config action opens/creates config through openFile notification
         before_open = len(host.opened)
         start = len(host.events)
-        host.notify("winc/click", {"page": "actions", "tab": 8, "id": "act-config"})
+        host.action("config", {"path": workspace, "remote": None})
         host.wait_notice(error=False, timeout=15, start=start)
         deadline = time.time() + 10
         while time.time() < deadline and len(host.opened) == before_open:
@@ -1041,16 +1152,12 @@ def test_sftp_flow():
         assert host.show_pages[-1].get("page") == "remote"
         print("  status click opens remote explorer OK")
 
-        # log page
-        host.notify("winc/pageOpened", {"page": "log", "tab": 9})
-        start = len(host.events)
-        host.wait_for(lambda e: e["method"] == "winc/render" and e["params"].get("page") == "log", timeout=10, start=start)
-        time.sleep(0.2)
-        assert "log-root" in collect_ids(host.renders["log"]["nodes"])
-        log_text = json.dumps(host.renders["log"]["nodes"], ensure_ascii=False)
-        assert "uploaded hello.txt -> /hello.txt" in log_text, log_text[:1500]
-        assert "downloaded /hello.txt -> hello.txt" in log_text, log_text[:1500]
-        print("  log page (with transfer debug records) OK")
+        # Logs go to stderr (captured by Winc built-in plugin output, read-only with line numbers).
+        host.wait_stderr("uploaded hello.txt -> /hello.txt")
+        host.wait_stderr("downloaded /hello.txt -> hello.txt")
+        host.wait_stderr("[debug]")
+        assert "log" not in host.renders, "removed debug output page was rendered"
+        print("  plugin output logs via stderr OK")
 
         # open remote file (guide: set plugin setting downloadWhenOpenInRemoteExplorer false -> edit in local)
         # write remote file then trigger open via remote explorer row open button
@@ -1118,7 +1225,55 @@ def test_sftp_flow():
         assert host.diffs, "showDiff was not requested"
         print("  diff remote file OK")
 
-        # chmod/times via config? check remote file mtime matches local roughly
+        # New File must not silently truncate an existing remote file.
+        existing_remote = os.path.join(remote, "exists-remote.txt")
+        with open(existing_remote, "w") as f:
+            f.write("keep-this")
+        host.input_answers.append("exists-remote.txt")
+        host.pick_answers.append(1)  # cancel overwrite
+        host.notify("winc/pageOpened", {"page": "remote", "tab": 7})
+        host.notify("winc/click", {"page": "remote", "tab": 7, "id": "tb-newfile"})
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if any(method == "winc/showPick" for method, _ in host.requests_seen):
+                break
+            time.sleep(0.05)
+        time.sleep(0.5)
+        assert open(existing_remote).read() == "keep-this", "existing remote file was truncated"
+        print("  new remote file asks before overwriting OK")
+
+        # Unknown/changed host keys must be rejected even with a cached-looking config.
+        kh = os.path.join(host.home, ".ssh", "known_hosts")
+        wrong_key = paramiko.RSAKey.generate(2048)
+        with open(kh, "w") as f:
+            f.write(f"[127.0.0.1]:{sftp.port} {wrong_key.get_name()} {wrong_key.get_base64()}\n")
+        host.notify("winc/documentSaved", {
+            "path": os.path.join(workspace, ".winc", "sftp.json"),
+            "remote": None, "document": 3, "revision": 1, "language": "json",
+        })
+        time.sleep(0.6)
+        start = len(host.events)
+        host.action("test-connection", {"path": workspace, "remote": None})
+        ev, _ = host.wait_notice(error=True, timeout=20, start=start)
+        msg = ev["params"]["message"]
+        assert "主机密钥" in msg or "host key" in msg.lower(), ev
+        print("  changed host key rejected OK")
+
+        # Edit Configuration must keep a malformed existing config instead of replacing it.
+        cfg_path = os.path.join(workspace, ".winc", "sftp.json")
+        with open(cfg_path, "w") as f:
+            f.write("{ this is not valid json")
+        before_open = len(host.opened)
+        start = len(host.events)
+        host.action("config", {"path": workspace, "remote": None})
+        deadline = time.time() + 10
+        while time.time() < deadline and len(host.opened) == before_open:
+            time.sleep(0.1)
+        assert len(host.opened) > before_open
+        assert open(cfg_path).read() == "{ this is not valid json", "malformed config was overwritten"
+        assert host.opened[-1].get("path", "").endswith(".winc/sftp.json")
+        print("  edit config keeps malformed config OK")
+
         print("  SFTP flow passed")
         return host
     finally:
@@ -1172,6 +1327,27 @@ def test_ftp_flow(tls=False, control_only=False):
         target = os.path.join(channel_root, "ftp-upload.txt")
         assert open(target).read() == "ftp-content"
         print(f"  {label} upload OK")
+
+        if not tls:
+            # Server closes the idle control connection; next operation must reconnect.
+            for handler in list(server.handlers):
+                try:
+                    handler.close()
+                except Exception:
+                    pass
+            time.sleep(0.5)
+            reconnect_file = os.path.join(workspace, "ftp-reconnect.txt")
+            with open(reconnect_file, "w") as f:
+                f.write("after-reconnect")
+            host.notify("winc/activeEditorChanged", {"path": reconnect_file, "remote": None})
+            time.sleep(0.2)
+            start = len(host.events)
+            host.action("upload-active-file")
+            host.wait_notice(error=False, timeout=20, start=start)
+            assert open(os.path.join(channel_root, "ftp-reconnect.txt")).read() == "after-reconnect"
+            print(f"  {label} reconnect after server close OK")
+            host.notify("winc/activeEditorChanged", {"path": local_file, "remote": None})
+            time.sleep(0.2)
 
         # download
         with open(target, "w") as f:
@@ -1242,7 +1418,7 @@ def test_context_root_mapping():
         assert "空闲" in host.status.get("sftp", ""), host.status
         print("  idle status indicator OK")
 
-        # unmatched path: concise Chinese hint, technical detail only in log page
+        # unmatched path: concise Chinese hint, technical detail only in plugin output log
         unmatched = os.path.join(workspace, "outside")
         os.makedirs(unmatched)
         with open(os.path.join(unmatched, "x.txt"), "w") as f:
@@ -1256,10 +1432,7 @@ def test_context_root_mapping():
             start=start,
         )
         assert ev["params"].get("level") != "error", ev
-        host.notify("winc/pageOpened", {"page": "log", "tab": 3})
-        time.sleep(0.3)
-        log_nodes = json.dumps(host.renders.get("log", {}), ensure_ascii=False)
-        assert "no configuration context matches" in log_nodes, log_nodes[:1500]
+        host.wait_stderr("no configuration context matches")
         print("  unmatched context hint + technical log OK")
     finally:
         host.stop()
@@ -1354,6 +1527,21 @@ def test_multi_context_git_scope_and_actions():
         assert "/b" in json.dumps(host.renders.get("remote", {}).get("nodes", []), ensure_ascii=False)
         print("  open remote explorer targets clicked config OK")
 
+        # Explorer upload without a selected dir must use the active config, not config 0.
+        explorer_file = os.path.join(workspace, "explorer-upload.txt")
+        with open(explorer_file, "w") as f:
+            f.write("to-b")
+        host.choose_paths = [explorer_file]
+        start = len(host.events)
+        host.notify("winc/click", {"page": "remote", "tab": 7, "id": "tb-upload"})
+        host.wait_notice(error=False, timeout=20, start=start)
+        deadline = time.time() + 10
+        while time.time() < deadline and not os.path.exists(os.path.join(remote, "b", "explorer-upload.txt")):
+            time.sleep(0.1)
+        assert os.path.exists(os.path.join(remote, "b", "explorer-upload.txt")), "explorer upload did not target selected config"
+        assert not os.path.exists(os.path.join(remote, "a", "explorer-upload.txt")), "explorer upload leaked to first config"
+        print("  explorer upload uses selected config OK")
+
         # Open SSH terminal uses the clicked SFTP config.
         before_terms = len(host.terminals)
         host.action("open-ssh-terminal", {"path": b_path, "remote": None})
@@ -1371,6 +1559,23 @@ def test_multi_context_git_scope_and_actions():
         ev, _ = host.wait_notice(error=True, timeout=10, start=start)
         assert "不是 SFTP 协议" in ev["params"]["message"], ev
         print("  open SSH terminal non-SFTP hint OK")
+
+        # sshCustomParams must not be able to smuggle a ProxyCommand.
+        bad = [dict(e) for e in config]
+        bad[1]["sshCustomParams"] = "-oProxyCommand=touch /tmp/winc-sftp-pwned"
+        write_config(workspace, bad)
+        host.notify("winc/documentSaved", {
+            "path": os.path.join(workspace, ".winc", "sftp.json"),
+            "remote": None, "document": 4, "revision": 1, "language": "json",
+        })
+        time.sleep(0.5)
+        before_terms = len(host.terminals)
+        start = len(host.events)
+        host.action("open-ssh-terminal", {"path": b_path, "remote": None})
+        ev, _ = host.wait_notice(error=True, timeout=10, start=start)
+        assert len(host.terminals) == before_terms, "unsafe sshCustomParams opened a terminal"
+        assert "不安全" in ev["params"]["message"], ev
+        print("  unsafe sshCustomParams rejected OK")
     finally:
         host.stop()
         sftp.stop()
@@ -1430,15 +1635,356 @@ def test_remote_workspace_disabled():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def test_sync_listing_failure_aborts():
+    """A failed remote listing must abort sync instead of planning deletions."""
+    print("== Sync listing failure ==")
+    root, workspace, remote = make_workspace()
+    os.makedirs(os.path.join(workspace, "sub"))
+    os.makedirs(os.path.join(remote, "sub"))
+    with open(os.path.join(workspace, "sub", "keep.txt"), "w") as f:
+        f.write("keep-local")
+    with open(os.path.join(remote, "sub", "rem.txt"), "w") as f:
+        f.write("rem")
+    sftp = SftpServer(remote)
+    host = MockHost(workspace, locale="zh-CN")
+    try:
+        write_config(workspace, {
+            "name": "sync", "host": "127.0.0.1", "port": sftp.port,
+            "username": "tester", "password": "secret",
+            "remotePath": "/", "uploadOnSave": False,
+            "syncOption": {"delete": True},
+        })
+        host.start()
+        time.sleep(0.8)
+        os.chmod(os.path.join(remote, "sub"), 0)
+        start = len(host.events)
+        host.action("sync-remote-to-local", {"path": workspace, "remote": None})
+        ev, _ = host.wait_notice(error=True, timeout=20, start=start)
+        assert os.path.exists(os.path.join(workspace, "sub", "keep.txt")), \
+            "local file was deleted after remote listing failure"
+        print("  sync aborted on remote listing failure OK")
+    finally:
+        try:
+            os.chmod(os.path.join(remote, "sub"), 0o755)
+        except OSError:
+            pass
+        host.stop()
+        sftp.stop()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_malicious_remote_names_rejected():
+    """Server-supplied names with .. must never escape the workspace."""
+    print("== Malicious remote names ==")
+    root, workspace, remote = make_workspace()
+    with open(os.path.join(remote, "normal.txt"), "w") as f:
+        f.write("normal")
+    sftp = SftpServer(remote, inject_entries=["../evil.txt"], unsafe_paths=True)
+    host = MockHost(workspace, locale="zh-CN")
+    try:
+        write_config(workspace, {
+            "name": "traversal", "host": "127.0.0.1", "port": sftp.port,
+            "username": "tester", "password": "secret",
+            "remotePath": "/", "uploadOnSave": False,
+        })
+        host.start()
+        time.sleep(0.8)
+        # Explorer must not expose unsafe names.
+        host.action("open-remote-explorer", {"path": workspace, "remote": None})
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            rendered = json.dumps(host.renders.get("remote", {}).get("nodes", []), ensure_ascii=False)
+            if "normal.txt" in rendered:
+                break
+            time.sleep(0.1)
+        assert "normal.txt" in rendered
+        assert "evil.txt" not in rendered, rendered
+        # Downloading the remote folder must abort before writing outside the workspace.
+        start = len(host.events)
+        host.action("download-folder", {"path": workspace, "remote": None})
+        host.wait_notice(error=True, timeout=20, start=start)
+        assert not os.path.exists(os.path.join(root, "evil.txt")), "download escaped workspace"
+        print("  malicious remote name rejected OK")
+    finally:
+        host.stop()
+        sftp.stop()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_download_folder_symlink_and_large_file():
+    print("== Download folders / symlinks / large files ==")
+    root, workspace, remote = make_workspace()
+    os.makedirs(os.path.join(workspace, "src"))
+    os.makedirs(os.path.join(workspace, "links"))
+    os.makedirs(os.path.join(workspace, "escape"))
+    os.makedirs(os.path.join(remote, "src"))
+    os.makedirs(os.path.join(remote, "links"))
+    os.makedirs(os.path.join(remote, "escape"))
+    outside = os.path.join(root, "outside")
+    os.makedirs(outside)
+    os.symlink(outside, os.path.join(workspace, "escape-outside"))
+    with open(os.path.join(remote, "index.html"), "w") as f:
+        f.write("root-index")
+    with open(os.path.join(remote, "src", "index.html"), "w") as f:
+        f.write("sub-index")
+    with open(os.path.join(workspace, "links", "evil"), "w") as f:
+        f.write("keep-local")
+    os.symlink("../../outside", os.path.join(remote, "links", "evil"))
+    big = b"0123456789abcdef" * ((17 * 1024 * 1024) // 16)
+    with open(os.path.join(remote, "big.bin"), "wb") as f:
+        f.write(big)
+    os.link(os.path.join(remote, "big.bin"), os.path.join(remote, "escape", "big.bin"))
+    sftp = SftpServer(remote)
+    host = MockHost(workspace)
+    try:
+        write_config(workspace, {
+            "name": "downloads", "host": "127.0.0.1", "port": sftp.port,
+            "username": "tester", "password": "secret",
+            "remotePath": "/", "uploadOnSave": False,
+        })
+        host.start()
+        time.sleep(0.8)
+        # Subfolder download must read /src/index.html, not /index.html.
+        start = len(host.events)
+        host.action("download-folder", {"path": os.path.join(workspace, "src"), "remote": None})
+        host.wait_notice(error=False, timeout=20, start=start)
+        assert open(os.path.join(workspace, "src", "index.html")).read() == "sub-index"
+        assert not os.path.exists(os.path.join(workspace, "index.html"))
+        print("  download subfolder path mapping OK")
+
+        # Unsafe symlink target must be rejected and existing local file kept.
+        start = len(host.events)
+        host.action("download-folder", {"path": os.path.join(workspace, "links"), "remote": None})
+        host.wait_notice(error=False, timeout=20, start=start)
+        link_path = os.path.join(workspace, "links", "evil")
+        assert not os.path.islink(link_path)
+        assert open(link_path).read() == "keep-local"
+        print("  unsafe symlink target rejected + local file preserved OK")
+
+        # >16 MiB download must bypass winc/writeFile 16 MiB limit.
+        big_local = os.path.join(workspace, "big.bin")
+        host.notify("winc/activeEditorChanged", {"path": big_local, "remote": None})
+        time.sleep(0.2)
+        start = len(host.events)
+        host.action("download-active-file")
+        host.wait_notice(error=False, timeout=60, start=start)
+        assert os.path.getsize(big_local) == len(big)
+        with open(big_local, "rb") as f:
+            assert f.read() == big
+        write_calls = [
+            p for m, p in host.requests_seen
+            if m == "winc/writeFile" and p.get("path") == big_local
+        ]
+        assert not write_calls, "large file should bypass winc/writeFile"
+        print("  >16 MiB download via local atomic write OK")
+
+        # >16 MiB upload uses chunked range reads.
+        start = len(host.events)
+        host.action("upload-active-file")
+        host.wait_notice(error=False, timeout=60, start=start)
+        with open(os.path.join(remote, "big.bin"), "rb") as f:
+            assert f.read() == big
+        assert any(m == "winc/readFile" and p.get("range") for m, p in host.requests_seen), \
+            "large upload did not use range reads"
+        print("  >16 MiB upload via chunked range read OK")
+
+        # Large direct write must reject a local symlink escaping the workspace.
+        # Escape path: local workspace/escape-outside points to root/outside.
+        escaped_target = os.path.join(workspace, "escape-outside", "big.bin")
+        # download_path expects workspace-relative path; use a symlinked directory inside workspace
+        # instead: workspace/escape is a real dir; create workspace/escape/out -> outside.
+        os.symlink(outside, os.path.join(workspace, "escape", "out"))
+        remote_escape = os.path.join(remote, "escape", "out")
+        os.makedirs(remote_escape)
+        os.link(os.path.join(remote, "big.bin"), os.path.join(remote_escape, "big.bin"))
+        start = len(host.events)
+        host.action("download-file", {
+            "path": os.path.join(workspace, "escape", "out", "big.bin"), "remote": None,
+        })
+        host.wait_notice(error=True, timeout=30, start=start)
+        assert not os.path.exists(os.path.join(outside, "big.bin")), "large write escaped via local symlink"
+        print("  large write symlink escape rejected OK")
+    finally:
+        host.stop()
+        sftp.stop()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_sync_scope_and_type_conflicts():
+    print("== Sync folder scope and type conflicts ==")
+    root, workspace, remote = make_workspace()
+    os.makedirs(os.path.join(workspace, "a"))
+    os.makedirs(os.path.join(workspace, "b"))
+    with open(os.path.join(workspace, "a", "1.txt"), "w") as f:
+        f.write("a1")
+    with open(os.path.join(workspace, "b", "1.txt"), "w") as f:
+        f.write("b1")
+    sftp = SftpServer(remote)
+    host = MockHost(workspace)
+    try:
+        write_config(workspace, {
+            "name": "sync", "host": "127.0.0.1", "port": sftp.port,
+            "username": "tester", "password": "secret",
+            "remotePath": "/", "uploadOnSave": False,
+            "syncOption": {"delete": False},
+        })
+        host.start()
+        time.sleep(0.8)
+        # Folder-scoped sync only touches selected folder a.
+        start = len(host.events)
+        host.action("sync-local-to-remote", {"path": os.path.join(workspace, "a"), "remote": None})
+        host.wait_notice(error=False, timeout=30, start=start)
+        assert open(os.path.join(remote, "a", "1.txt")).read() == "a1"
+        assert not os.path.exists(os.path.join(remote, "b", "1.txt")), "folder sync synced whole config"
+        print("  folder-scoped sync OK")
+
+        # Remote->Local: local dir 'foo' vs remote file 'foo' must keep remote file.
+        os.makedirs(os.path.join(workspace, "foo"))
+        with open(os.path.join(workspace, "foo", "inner.txt"), "w") as f:
+            f.write("inner")
+        with open(os.path.join(remote, "foo"), "w") as f:
+            f.write("remote-foo")
+        start = len(host.events)
+        host.action("sync-remote-to-local", {"path": workspace, "remote": None})
+        host.wait_notice(error=False, timeout=30, start=start)
+        assert os.path.isfile(os.path.join(remote, "foo")), "remote file was deleted by RemoteToLocal"
+        assert open(os.path.join(remote, "foo")).read() == "remote-foo"
+        assert os.path.isfile(os.path.join(workspace, "foo"))
+        assert open(os.path.join(workspace, "foo")).read() == "remote-foo"
+        print("  RemoteToLocal type conflict keeps remote file OK")
+
+        # Local->Remote type conflict: local file 'bar' vs remote dir 'bar' must delete remote dir first.
+        with open(os.path.join(workspace, "bar"), "w") as f:
+            f.write("local-bar")
+        os.makedirs(os.path.join(remote, "bar"))
+        with open(os.path.join(remote, "bar", "old.txt"), "w") as f:
+            f.write("old")
+        start = len(host.events)
+        host.action("sync-local-to-remote", {"path": workspace, "remote": None})
+        host.wait_notice(error=False, timeout=30, start=start)
+        assert os.path.isfile(os.path.join(remote, "bar")), "remote directory was not replaced by file"
+        assert open(os.path.join(remote, "bar")).read() == "local-bar"
+        print("  LocalToRemote type conflict delete-before-transfer OK")
+    finally:
+        host.stop()
+        sftp.stop()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_sync_missing_root_and_ftp_permission():
+    print("== Sync missing root / FTP 550 permission ==")
+    root, workspace, remote = make_workspace()
+    with open(os.path.join(workspace, "keep.txt"), "w") as f:
+        f.write("keep")
+    sftp = SftpServer(remote)
+    host = MockHost(workspace)
+    try:
+        write_config(workspace, {
+            "name": "missing-root", "host": "127.0.0.1", "port": sftp.port,
+            "username": "tester", "password": "secret",
+            "remotePath": "/does-not-exist", "uploadOnSave": False,
+            "syncOption": {"delete": True},
+        })
+        host.start()
+        time.sleep(0.8)
+        start = len(host.events)
+        host.action("sync-remote-to-local", {"path": workspace, "remote": None})
+        host.wait_notice(error=True, timeout=20, start=start)
+        assert os.path.exists(os.path.join(workspace, "keep.txt")), "local file deleted after missing remote root"
+        print("  mistyped remotePath abort sync OK")
+    finally:
+        host.stop()
+        sftp.stop()
+        shutil.rmtree(root, ignore_errors=True)
+
+    # FTP 550 Permission denied must not count as missing directory.
+    root, workspace, remote = make_workspace()
+    channel_root = os.path.join(root, "ftp_root")
+    os.makedirs(os.path.join(workspace, "locked"))
+    os.makedirs(os.path.join(channel_root, "locked"))
+    with open(os.path.join(workspace, "locked", "local.txt"), "w") as f:
+        f.write("keep-local")
+    with open(os.path.join(channel_root, "locked", "remote.txt"), "w") as f:
+        f.write("remote")
+    server = FtpTestServer(channel_root)
+    host = MockHost(workspace)
+    try:
+        write_config(workspace, {
+            "name": "ftp-perm", "protocol": "ftp",
+            "host": "127.0.0.1", "port": server.port,
+            "username": "tester", "password": "secret",
+            "remotePath": "/", "uploadOnSave": False,
+            "syncOption": {"delete": True},
+        })
+        host.start()
+        time.sleep(0.8)
+        os.chmod(os.path.join(channel_root, "locked"), 0)
+        start = len(host.events)
+        host.action("sync-remote-to-local", {"path": workspace, "remote": None})
+        host.wait_notice(error=True, timeout=20, start=start)
+        assert os.path.exists(os.path.join(workspace, "locked", "local.txt")), "local file deleted on FTP 550"
+        print("  FTP 550 permission denied abort sync OK")
+    finally:
+        try:
+            os.chmod(os.path.join(channel_root, "locked"), 0o755)
+        except OSError:
+            pass
+        host.stop()
+        server.stop()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_temp_file_unique_name():
+    print("== Temp upload unique name ==")
+    root, workspace, remote = make_workspace()
+    with open(os.path.join(workspace, "foo.txt"), "w") as f:
+        f.write("new-content")
+    with open(os.path.join(remote, "foo.txt.new"), "w") as f:
+        f.write("keep-existing")
+    sftp = SftpServer(remote)
+    host = MockHost(workspace)
+    try:
+        write_config(workspace, {
+            "name": "temp", "host": "127.0.0.1", "port": sftp.port,
+            "username": "tester", "password": "secret",
+            "remotePath": "/", "uploadOnSave": False,
+            "useTempFile": True,
+        })
+        host.start()
+        time.sleep(0.8)
+        source = os.path.join(workspace, "foo.txt")
+        host.notify("winc/activeEditorChanged", {"path": source, "remote": None})
+        time.sleep(0.2)
+        start = len(host.events)
+        host.action("upload-active-file")
+        host.wait_notice(error=False, timeout=20, start=start)
+        assert open(os.path.join(remote, "foo.txt")).read() == "new-content"
+        assert open(os.path.join(remote, "foo.txt.new")).read() == "keep-existing"
+        print("  temp upload uses unique name OK")
+    finally:
+        host.stop()
+        sftp.stop()
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     if not PLUGIN_BIN.exists():
         print(f"plugin binary not found: {PLUGIN_BIN}", file=sys.stderr)
         return 2
+    manifest = json.loads((Path(__file__).resolve().parent.parent / "plugin.json").read_text(encoding="utf-8"))
+    page_ids = [page.get("id") for page in manifest.get("contributes", {}).get("pages", [])]
+    assert page_ids == ["remote"], page_ids
     try:
         test_sftp_flow()
         test_context_root_mapping()
+        test_sync_listing_failure_aborts()
+        test_malicious_remote_names_rejected()
         test_multi_context_git_scope_and_actions()
         test_remote_workspace_disabled()
+        test_download_folder_symlink_and_large_file()
+        test_sync_scope_and_type_conflicts()
+        test_sync_missing_root_and_ftp_permission()
+        test_temp_file_unique_name()
         try:
             test_ftp_flow(tls=False)
         except ImportError as exc:
