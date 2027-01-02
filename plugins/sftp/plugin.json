@@ -45,34 +45,34 @@
     ],
     "binaries": {
       "macos-arm64": {
-        "url": "https://github.com/lx0758/Winc-Plugins/releases/download/sftp-v0.1.0/sftp-macos-arm64.zip",
-        "sha256": "9da0a054374c1cf0a30f21947e5d86922063b5a54639037640b89c1db679c6c5",
-        "size": 3846985
+        "url": "https://github.com/lx0758/Winc-Plugins/releases/download/sftp-v0.1.2/sftp-macos-arm64.zip",
+        "sha256": "97cfde867f50f347a2d81b00cdbef3ce07de4b8f4b59d115fdb663fa7fd5834d",
+        "size": 3886263
       },
       "macos-x64": {
-        "url": "https://github.com/lx0758/Winc-Plugins/releases/download/sftp-v0.1.0/sftp-macos-x64.zip",
-        "sha256": "fd401ce12466c5cae5cc0be2e261a43038d124fd95561059bb66140acc837e36",
-        "size": 4181430
+        "url": "https://github.com/lx0758/Winc-Plugins/releases/download/sftp-v0.1.2/sftp-macos-x64.zip",
+        "sha256": "bd72206f94eaa1735fb87c83e0849576c82d047cd1675a469b8ca7dc2ebf8e70",
+        "size": 4233544
       },
       "linux-arm64": {
-        "url": "https://github.com/lx0758/Winc-Plugins/releases/download/sftp-v0.1.0/sftp-linux-arm64.zip",
-        "sha256": "1096e1189cd7b91933d00f3d8e3be511e124abcdaeafe86d244ced91fa625e8d",
-        "size": 4106533
+        "url": "https://github.com/lx0758/Winc-Plugins/releases/download/sftp-v0.1.2/sftp-linux-arm64.zip",
+        "sha256": "0e4c9578016ba22959547ea11e548285eee1c5b605e60273b4e7ed04daa47a91",
+        "size": 4145027
       },
       "linux-x64": {
-        "url": "https://github.com/lx0758/Winc-Plugins/releases/download/sftp-v0.1.0/sftp-linux-x64.zip",
-        "sha256": "aa5f8069a5f0a94a8402c98d12e90d6f6aa1d24c2a4d97037ceb2aff080c5cc5",
-        "size": 4344679
+        "url": "https://github.com/lx0758/Winc-Plugins/releases/download/sftp-v0.1.2/sftp-linux-x64.zip",
+        "sha256": "da53ff788e0b50ab1acbf0df1b071687c9b1456097e69215ddcd6e52086d01ca",
+        "size": 4384792
       },
       "windows-arm64": {
-        "url": "https://github.com/lx0758/Winc-Plugins/releases/download/sftp-v0.1.0/sftp-windows-arm64.zip",
-        "sha256": "6f4e80cfb9d746268900f41478f4cb8a29036c77fd10121ffa625d1891cf6adb",
-        "size": 4060850
+        "url": "https://github.com/lx0758/Winc-Plugins/releases/download/sftp-v0.1.2/sftp-windows-arm64.zip",
+        "sha256": "ca42175ec14f45aa84591d636d2c9c4d2675fb4099292f4b40777835ea20dd19",
+        "size": 4102310
       },
       "windows-x64": {
-        "url": "https://github.com/lx0758/Winc-Plugins/releases/download/sftp-v0.1.0/sftp-windows-x64.zip",
-        "sha256": "1a8f4601bb69cd76fdba36670421b0d900593a7f409aaf5d44d1924d3a398c02",
-        "size": 4341226
+        "url": "https://github.com/lx0758/Winc-Plugins/releases/download/sftp-v0.1.2/sftp-windows-x64.zip",
+        "sha256": "7094d037b37efa847e6ad8ce83345a86857b6581b9bf05c835866075e4974cae",
+        "size": 4388287
       }
     }
   },
